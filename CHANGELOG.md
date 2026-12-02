@@ -31,6 +31,9 @@ First public version of WAVEX.
 - **Small handshakes** for networks that drop large datagrams: after two unanswered attempts the device sends its
   init in fragments of at most 700 bytes and gets the response the same way (tested on a path dropping
   datagrams of 1,240 bytes and more).
+- **Device info**: each device reports its OS and client version inside the encrypted handshake; `users` and
+  `monitor` show it (cleaned to printable text, at most 64 bytes). A device's MAC address can't be shown: it never
+  leaves the local network.
 - **Per-device speed limits**: `setup -rate MBIT` for every device, `add NAME -rate MBIT` (or `rate_mbit` in
   peers.json) for one; changes apply to connected devices at once.
 - **Prometheus metrics**: `setup -metrics 127.0.0.1:9101` (off by default; counts only, nothing that identifies a

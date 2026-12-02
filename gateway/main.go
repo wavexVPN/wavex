@@ -120,6 +120,7 @@ type peer struct {
 	endpoint *net.UDPAddr
 	conn     *net.UDPConn // the socket the client reaches us on (keeps its packets on one core)
 	since    time.Time    // first handshake of this connection
+	info     string       // what the device says it is (OS, client, version), from its handshake
 
 	lastHandshake atomic.Int64 // unix seconds
 	rx, tx        atomic.Uint64
@@ -547,6 +548,7 @@ func (s *server) handshake(j handshakeJob) {
 		s.byIndex.CompareAndDelete(p.next.Local, p)
 	}
 	p.next = res.Session
+	p.info = res.DeviceInfo
 	if p.current == nil {
 		p.endpoint, p.conn = j.from, j.conn
 	}
@@ -561,7 +563,7 @@ func (s *server) handshake(j handshakeJob) {
 	} else {
 		_, _ = j.conn.WriteToUDP(res.Response, j.from)
 	}
-	s.logs.handshake("ok %s ip=%s from=%s took=%s", shortKey(res.Client), res.TunnelIP, j.from, time.Since(started).Round(10*time.Microsecond))
+	s.logs.handshake("ok %s ip=%s from=%s took=%s device=%q", shortKey(res.Client), res.TunnelIP, j.from, time.Since(started).Round(10*time.Microsecond), res.DeviceInfo)
 }
 
 func (s *server) newIndex() uint32 {

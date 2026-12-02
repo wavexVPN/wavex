@@ -147,6 +147,7 @@ type Status struct {
 type User struct {
 	Key           string    `json:"key"`
 	Name          string    `json:"name,omitempty"`
+	Device        string    `json:"device,omitempty"` // OS and client, as the device reports it
 	TunnelIP      string    `json:"tunnel_ip"`
 	Endpoint      string    `json:"endpoint"`
 	Since         time.Time `json:"since"`
@@ -237,12 +238,12 @@ func (s *server) users() []User {
 	out := make([]User, 0, len(peers))
 	for _, p := range peers {
 		p.mu.Lock()
-		cur, ep := p.current, p.endpoint
+		cur, ep, info := p.current, p.endpoint, p.info
 		p.mu.Unlock()
 		if cur == nil {
 			continue
 		}
-		u := User{Key: shortKey(p.key), Name: names[p.key], TunnelIP: p.ip.String(), Since: p.since, LastHandshake: time.Unix(p.lastHandshake.Load(), 0),
+		u := User{Key: shortKey(p.key), Name: names[p.key], Device: info, TunnelIP: p.ip.String(), Since: p.since, LastHandshake: time.Unix(p.lastHandshake.Load(), 0),
 			LastSeen: cur.LastReceive(), RxBytes: p.rx.Load(), TxBytes: p.tx.Load()}
 		if ep != nil {
 			u.Endpoint = ep.String()

@@ -431,7 +431,7 @@ rejected cleanly rather than misread.
 | Noise protocol name | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` |
 | Prologue | `WAVEX v1` |
 | PSK derivation | `HKDF-SHA256(ikm = ML-KEM secret, salt = SHA-256(encapsulation key ‖ ciphertext), info = "wavex v1 mlkem psk")`, 32 bytes |
-| Options | `type(1) ‖ length(1) ‖ value`, at most 512 bytes; unknown types are skipped. 1 = tunnel IPv4 (4), 2 = tunnel IPv6 (16), 3 = DNS server (4 or 16, at most 4), 16 = small replies (init, empty: send the response in fragments) |
+| Options | `type(1) ‖ length(1) ‖ value`, at most 512 bytes; unknown types are skipped. 1 = tunnel IPv4 (4), 2 = tunnel IPv6 (16), 3 = DNS server (4 or 16, at most 4), 16 = small replies (init, empty: send the response in fragments), 17 = device info (init: OS and client as text, at most 64 bytes, shown to the operator) |
 | Small handshakes | after two unanswered full-size inits, a device sends its init in fragments of at most 700 bytes and asks for the response the same way; the node reassembles at most 4,096 handshakes at once, each for at most 2 s |
 | Clock tolerance | an init timestamp may be at most 3 minutes ahead of the node's clock |
 | mac1 key | `BLAKE2s("mac1----" ‖ receiver public key)` |

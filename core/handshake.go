@@ -76,11 +76,33 @@ func NewInitWithCookie(client KeyPair, serverPub []byte, localIndex uint32, now 
 // NewInitSmall is NewInitWithCookie for networks that drop large datagrams: the init comes back as fragments
 // (send them all), and the node is asked to fragment its response too.
 func NewInitSmall(client KeyPair, serverPub []byte, localIndex uint32, now time.Time, cookie []byte) ([][]byte, *ClientHandshake, error) {
-	init, ch, err := newInit(client, serverPub, localIndex, now, cookie, appendOption(nil, OptSmallReplies, nil))
+	return NewInitWith(client, serverPub, localIndex, now, InitConfig{Cookie: cookie, Small: true})
+}
+
+// InitConfig is what a device may add to its init.
+type InitConfig struct {
+	Cookie     []byte // mac2, from the node's cookie reply while it is under load
+	Small      bool   // send the init in fragments and ask for the response in fragments
+	DeviceInfo string // what the device is, for the operator, e.g. "Windows 11 · WAVEX Connect 0.1.0"
+}
+
+// NewInitWith builds an init with the options in cfg. It returns one packet, or the fragments to send if cfg.Small.
+func NewInitWith(client KeyPair, serverPub []byte, localIndex uint32, now time.Time, cfg InitConfig) ([][]byte, *ClientHandshake, error) {
+	var opts []byte
+	if cfg.Small {
+		opts = appendOption(opts, OptSmallReplies, nil)
+	}
+	if info := cleanDeviceInfo(cfg.DeviceInfo); info != "" {
+		opts = appendOption(opts, OptDeviceInfo, []byte(info))
+	}
+	init, ch, err := newInit(client, serverPub, localIndex, now, cfg.Cookie, opts)
 	if err != nil {
 		return nil, nil, err
 	}
-	return Fragment(init), ch, nil
+	if cfg.Small {
+		return Fragment(init), ch, nil
+	}
+	return [][]byte{init}, ch, nil
 }
 
 func newInit(client KeyPair, serverPub []byte, localIndex uint32, now time.Time, cookie, options []byte) ([]byte, *ClientHandshake, error) {
@@ -219,6 +241,9 @@ type HandshakeResult struct {
 	Response []byte
 	// SmallReplies: the device asked for the response in fragments (send Fragment(Response)).
 	SmallReplies bool
+	// DeviceInfo: what the device says it is (OS, client and version), for the operator's eyes; it is not
+	// authenticated beyond being sent by the device's own key, so never base a decision on it.
+	DeviceInfo string
 }
 
 // Respond validates an init packet and builds the response. localIndex names the new session.
@@ -251,9 +276,14 @@ func (r *Responder) Respond(pkt []byte, localIndex uint32, now time.Time) (*Hand
 		return nil, ErrShort
 	}
 	ekBytes := payload[12 : 12+mlkem.EncapsulationKeySize768]
-	small := false
-	if err := parseOptions(payload[12+mlkem.EncapsulationKeySize768:], func(typ byte, _ []byte) error {
-		small = small || typ == OptSmallReplies
+	small, info := false, ""
+	if err := parseOptions(payload[12+mlkem.EncapsulationKeySize768:], func(typ byte, v []byte) error {
+		switch typ {
+		case OptSmallReplies:
+			small = true
+		case OptDeviceInfo:
+			info = cleanDeviceInfo(string(v))
+		}
 		return nil
 	}); err != nil {
 		return nil, err
@@ -312,5 +342,5 @@ func (r *Responder) Respond(pkt []byte, localIndex uint32, now time.Time) (*Hand
 	}
 	r.last[client] = ts // only after everything checked out
 	r.mu.Unlock()
-	return &HandshakeResult{Session: newSession(localIndex, remote, send, recv, now), Client: client, TunnelIP: ip, Response: out, SmallReplies: small}, nil
+	return &HandshakeResult{Session: newSession(localIndex, remote, send, recv, now), Client: client, TunnelIP: ip, Response: out, SmallReplies: small, DeviceInfo: info}, nil
 }

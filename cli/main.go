@@ -432,22 +432,27 @@ func (c *client) sendInit(now time.Time, cookie []byte) (*core.ClientHandshake, 
 	if c.noReply.Add(1) > 2 && !c.small.Swap(true) {
 		log.Printf("no answer to full-size handshakes: switching to small packets")
 	}
-	if c.small.Load() {
-		frags, hs, err := core.NewInitSmall(c.kp, c.srvPub[:], index(), now, cookie)
-		if err != nil {
-			return nil, err
-		}
-		for _, f := range frags {
-			_, _ = c.conn.WriteToUDP(f, c.srv)
-		}
-		return hs, nil
-	}
-	init, hs, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), now, cookie)
+	pkts, hs, err := core.NewInitWith(c.kp, c.srvPub[:], index(), now, core.InitConfig{Cookie: cookie, Small: c.small.Load(), DeviceInfo: deviceInfo()})
 	if err != nil {
 		return nil, err
 	}
-	_, _ = c.conn.WriteToUDP(init, c.srv)
+	for _, p := range pkts {
+		_, _ = c.conn.WriteToUDP(p, c.srv)
+	}
 	return hs, nil
+}
+
+// deviceInfo tells the node's operator what this device runs, e.g. "Ubuntu 24.04.1 LTS · wavex v0.1.0".
+func deviceInfo() string {
+	osName := "Linux"
+	if b, err := os.ReadFile("/etc/os-release"); err == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			if v, ok := strings.CutPrefix(l, "PRETTY_NAME="); ok {
+				osName = strings.Trim(v, `"`)
+			}
+		}
+	}
+	return osName + " · wavex " + version
 }
 
 func (c *client) freshCookie() []byte {

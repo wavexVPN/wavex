@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -450,5 +451,21 @@ func TestSmallHandshake(t *testing.T) {
 	}
 	if _, ok := late.Add("x", []byte{TypeFragment, Version, 0, 0, 1, 0, 0, 0, 9, 9, 1}, now); ok {
 		t.Error("a fragment with an impossible count was accepted")
+	}
+}
+
+func TestDeviceInfo(t *testing.T) {
+	server, client, r := setup(t)
+	now := time.Now()
+	pkts, _, err := NewInitWith(client, server.Public, 7, now, InitConfig{DeviceInfo: "Windows 11 \x1b[31m· WAVEX Connect 0.1.0" + strings.Repeat("x", 100)})
+	if err != nil || len(pkts) != 1 {
+		t.Fatal(err)
+	}
+	res, err := r.Respond(pkts[0], 42, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.DeviceInfo, "Windows 11 [31m· WAVEX Connect 0.1.0") || len(res.DeviceInfo) > maxDeviceInfo || strings.ContainsRune(res.DeviceInfo, 0x1b) {
+		t.Fatalf("device info %q", res.DeviceInfo)
 	}
 }

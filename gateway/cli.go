@@ -186,18 +186,18 @@ func printUsers(users []User, prev map[string]User, dt time.Duration) {
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	if prev != nil {
-		fmt.Fprintln(w, "DEVICE\tTUNNEL IP\tREAL ADDRESS\tCONNECTED\tLAST SEEN\tIN/s\tOUT/s\tIN\tOUT")
+		fmt.Fprintln(w, "DEVICE\tSYSTEM\tTUNNEL IP\tREAL ADDRESS\tCONNECTED\tLAST SEEN\tIN/s\tOUT/s\tIN\tOUT")
 	} else {
-		fmt.Fprintln(w, "DEVICE\tTUNNEL IP\tREAL ADDRESS\tCONNECTED\tLAST SEEN\tLAST HANDSHAKE\tIN\tOUT")
+		fmt.Fprintln(w, "DEVICE\tSYSTEM\tTUNNEL IP\tREAL ADDRESS\tCONNECTED\tLAST SEEN\tLAST HANDSHAKE\tIN\tOUT")
 	}
 	for _, u := range users {
 		label := cmp.Or(u.Name, u.Key) // what the operator called it in wavex-gateway add
 		if prev != nil {
 			p := prev[u.Key]
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", label, u.TunnelIP, u.Endpoint, ago(u.Since), ago(u.LastSeen),
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", label, cmp.Or(u.Device, "-"), u.TunnelIP, u.Endpoint, ago(u.Since), ago(u.LastSeen),
 				rate(u.RxBytes, p.RxBytes, dt), rate(u.TxBytes, p.TxBytes, dt), bytes(u.RxBytes), bytes(u.TxBytes))
 		} else {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", label, u.TunnelIP, u.Endpoint, ago(u.Since), ago(u.LastSeen), ago(u.LastHandshake), bytes(u.RxBytes), bytes(u.TxBytes))
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", label, cmp.Or(u.Device, "-"), u.TunnelIP, u.Endpoint, ago(u.Since), ago(u.LastSeen), ago(u.LastHandshake), bytes(u.RxBytes), bytes(u.TxBytes))
 		}
 	}
 	_ = w.Flush()
