@@ -51,6 +51,19 @@ On **any other Linux with systemd**, one line does both:
 curl -fsSL https://raw.githubusercontent.com/wavexVPN/wavex/main/install.sh | sudo sh
 ```
 
+With **Docker** (the image configures itself from the environment; the volume keeps the key and devices):
+
+```sh
+docker run -d --name wavex --restart unless-stopped \
+  --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.ip_forward=1 \
+  -p 51900:51900/udp -v wavex:/etc/wavex -e WAVEX_ENDPOINT=vpn.example.com \
+  ghcr.io/wavexvpn/wavex-gateway
+docker exec wavex wavex-gateway add phone -o - > phone.wavex
+```
+
+The container also reads `WAVEX_PORT`, `WAVEX_DNS`, `WAVEX_ALLOW_LAN=1`, `WAVEX_IPV6=on`, `WAVEX_RATE` (Mbit/s per
+device) and `WAVEX_METRICS` (e.g. `:9101`).
+
 `setup` creates the node key, starts the service, sets up NAT to the internet and opens the UDP port (51900; open it
 in your cloud firewall too). Devices get the internet, not your network: they can't reach each other, the private
 networks behind the server (unless `setup -allow-lan`) or the cloud metadata service.
@@ -308,8 +321,12 @@ Being precise about the limits is part of being secure:
 `/run/wavex`:
 
 ```text
-wavex-gateway setup [-endpoint HOST] [-port N]   make this machine a WAVEX server (safe to run again)
-wavex-gateway add NAME | remove NAME | list      the devices allowed to connect
+wavex-gateway setup [flags]          make this machine a WAVEX server; run again to change a setting, the
+                                     others stay: -endpoint HOST -port N -dns LIST -allow-lan -ipv6 auto|on|off
+                                     -rate MBIT (speed limit per device) -metrics ADDR (Prometheus, e.g. 127.0.0.1:9101)
+wavex-gateway add NAME [-rate MBIT]  allow a device (its own speed limit; 0 = none)
+wavex-gateway remove NAME | list     revoke a device at once | the devices allowed, with their limits
+wavex-gateway firewall up | down     the NAT and forwarding rules (systemd runs this as wavex-nat)
 wavex-gateway uninstall [-purge]                 stop and remove the server (-purge: the key and devices too)
 wavex-gateway status                 the service, the node and its traffic at a glance
 wavex-gateway users                  connected devices: tunnel IP, real address, since, last seen, traffic

@@ -82,6 +82,8 @@ func main() {
 		fs.StringVar(&cfg.logging, "logging", "/etc/wavex/logging.json", `log switches: {"server":true,"handshakes":false}`)
 		fs.StringVar(&cfg.control, "control", defaultControl, "control socket for the wavex-gateway command (root only)")
 		fs.StringVar(&cfg.state, "state", "/var/lib/wavex/handshakes", "where handshake timestamps are kept across restarts")
+		fs.IntVar(&cfg.rate, "rate", 0, "speed limit per device, Mbit/s in each direction (0: none; rate_mbit in peers.json overrides it)")
+		fs.StringVar(&cfg.metrics, "metrics", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9101 (empty: off)")
 		fs.IntVar(&cfg.workers, "workers", runtime.NumCPU(), "sockets and TUN queues (one per core)")
 		_ = fs.Parse(os.Args[2:])
 		var err error
@@ -103,9 +105,9 @@ func main() {
 var version = "dev" // set at release: -ldflags "-X main.version=v1.0.0"
 
 type config struct {
-	key, peers, listen, ifname, addr, addr6, stats, logging, control, state string
-	workers                                                                 int
-	dns                                                                     []netip.Addr
+	key, peers, listen, ifname, addr, addr6, stats, logging, control, state, metrics string
+	workers, rate                                                                    int
+	dns                                                                              []netip.Addr
 }
 
 type peer struct {
@@ -121,6 +123,16 @@ type peer struct {
 
 	lastHandshake atomic.Int64 // unix seconds
 	rx, tx        atomic.Uint64
+
+	// speed limit (under mu); limited lets unlimited devices skip the lock on every packet
+	up, down *rateLimit
+	limited  atomic.Bool
+}
+
+// setRate applies a speed limit in Mbit/s (0: none). Call with p.mu held.
+func (p *peer) setRate(mbit int) {
+	p.up, p.down = newRateLimit(mbit), newRateLimit(mbit)
+	p.limited.Store(mbit > 0)
 }
 
 type server struct {
@@ -141,6 +153,7 @@ type server struct {
 	mu        sync.Mutex // handshakes, housekeeping, the peer list
 	allowed   map[[32]byte]netip.Addr
 	names     map[[32]byte]string // from peers.json, for the operator's eyes only
+	rates     map[[32]byte]int    // per-device speed limits from peers.json (Mbit/s; absent: -rate)
 	byKey     map[[32]byte]*peer
 	limiter   map[string]*bucket
 	frags     core.Reassembler // handshakes from devices on networks that drop large datagrams
@@ -227,6 +240,9 @@ func run(cfg config) error {
 
 	go s.housekeeping()
 	go s.serveControl()
+	if cfg.metrics != "" {
+		go s.serveMetrics(cfg.metrics)
+	}
 	for i := 0; i < runtime.NumCPU(); i++ {
 		go s.handshakeWorker()
 	}
@@ -288,12 +304,13 @@ func (s *server) loadPeers(path string) error {
 			Name      string `json:"name"`
 			PublicKey string `json:"public_key"`
 			IP        string `json:"ip"`
+			RateMbit  *int   `json:"rate_mbit"`
 		} `json:"peers"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	allowed, names := map[[32]byte]netip.Addr{}, map[[32]byte]string{}
+	allowed, names, rates := map[[32]byte]netip.Addr{}, map[[32]byte]string{}, map[[32]byte]int{}
 	taken := map[netip.Addr]bool{}
 	for _, p := range doc.Peers {
 		k, err := core.DecodeKey(p.PublicKey)
@@ -308,19 +325,34 @@ func (s *server) loadPeers(path string) error {
 		}
 		taken[ip] = true
 		allowed[k], names[k] = ip, p.Name
+		if p.RateMbit != nil {
+			rates[k] = *p.RateMbit
+		}
 	}
 	s.mu.Lock()
-	s.allowed, s.names, s.peersMod = allowed, names, st.ModTime()
+	s.allowed, s.names, s.rates, s.peersMod = allowed, names, rates, st.ModTime()
 	dropped := 0
 	for k, p := range s.byKey {
 		if ip, ok := allowed[k]; !ok || ip != p.ip {
 			s.dropLocked(k, p)
 			dropped++
+			continue
 		}
+		p.mu.Lock() // a changed speed limit applies to connected devices at once
+		p.setRate(s.rateLocked(k))
+		p.mu.Unlock()
 	}
 	s.mu.Unlock()
 	s.logs.server("peers: %d authorized, %d disconnected", len(allowed), dropped)
 	return nil
+}
+
+// rateLocked is a device's speed limit: its own from peers.json, else -rate. Call with s.mu held.
+func (s *server) rateLocked(k [32]byte) int {
+	if r, ok := s.rates[k]; ok {
+		return r
+	}
+	return s.cfg.rate
 }
 
 // usableTunnelIP: an IPv4 host address in the tunnel network that isn't the node's own, the network address or the
@@ -466,6 +498,14 @@ func (s *server) data(conn *net.UDPConn, dev *os.File, pkt []byte, from *net.UDP
 	if dst, ok := ipDest(plain); ok && ((s.pool.Contains(dst) && dst != s.self) || (s.pool6.IsValid() && s.pool6.Contains(dst) && dst != s.self6)) {
 		return // devices may not reach each other (the node firewall blocks this too)
 	}
+	if p.limited.Load() {
+		p.mu.Lock()
+		ok := p.up.allow(len(plain), now)
+		p.mu.Unlock()
+		if !ok {
+			return // over its speed limit
+		}
+	}
 	_, _ = dev.Write(plain)
 }
 
@@ -493,6 +533,7 @@ func (s *server) handshake(j handshakeJob) {
 	p := s.byKey[res.Client]
 	if p == nil {
 		p = &peer{key: res.Client, ip: res.TunnelIP, since: j.at}
+		p.setRate(s.rateLocked(res.Client))
 		s.byKey[res.Client] = p
 		s.byIP.Store(res.TunnelIP, p)
 		if s.pool6.IsValid() {
@@ -553,9 +594,10 @@ func (s *server) fromTun(dev *os.File) {
 		p := v.(*peer)
 		p.mu.Lock()
 		sess, ep, conn := p.current, p.endpoint, p.conn
+		allowed := !p.limited.Load() || p.down.allow(n, time.Now())
 		p.mu.Unlock()
-		if sess == nil || ep == nil || conn == nil {
-			continue // not confirmed yet: the client's keepalive after the handshake confirms it
+		if sess == nil || ep == nil || conn == nil || !allowed {
+			continue // not confirmed yet (the client's keepalive after the handshake confirms it), or over its limit
 		}
 		pkt, err := sess.AppendSeal(out[:0], buf[:n], time.Now())
 		if err != nil {

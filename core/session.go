@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/flynn/noise"
@@ -20,8 +21,9 @@ type Session struct {
 
 	send, recv noise.Cipher
 
+	counter atomic.Uint64 // next nonce: one atomic add per packet, no lock on the send path
+
 	mu       sync.Mutex
-	counter  uint64
 	window   replayWindow
 	lastRecv time.Time
 }
@@ -50,14 +52,10 @@ func (s *Session) AppendSeal(dst, packet []byte, now time.Time) ([]byte, error) 
 	if s.Expired(now) {
 		return nil, ErrExpired
 	}
-	s.mu.Lock()
-	n := s.counter
+	n := s.counter.Add(1) - 1 // every caller gets its own nonce, even on many cores at once
 	if n >= maxCounter {
-		s.mu.Unlock()
 		return nil, ErrNonceExhaust
 	}
-	s.counter++
-	s.mu.Unlock()
 
 	base := len(dst)
 	out := append(dst, make([]byte, headerData)...)

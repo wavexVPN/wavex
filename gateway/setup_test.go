@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wavexvpn/wavex/core"
 )
@@ -20,28 +21,28 @@ func TestDevices(t *testing.T) {
 		return core.EncodeKey(kp.Public)
 	}
 	k1 := key()
-	ip, err := addDevice(path, "phone", k1)
+	ip, err := addDevice(path, "phone", k1, nil)
 	if err != nil || ip.String() != "10.69.0.2" {
 		t.Fatalf("first device: %v %v", ip, err)
 	}
-	if ip, _ := addDevice(path, "laptop", key()); ip.String() != "10.69.0.3" {
+	if ip, _ := addDevice(path, "laptop", key(), nil); ip.String() != "10.69.0.3" {
 		t.Fatalf("second device: %v", ip)
 	}
-	if _, err := addDevice(path, "phone", key()); err == nil {
+	if _, err := addDevice(path, "phone", key(), nil); err == nil {
 		t.Error("a duplicate name was accepted")
 	}
-	if _, err := addDevice(path, "tablet", k1); err == nil {
+	if _, err := addDevice(path, "tablet", k1, nil); err == nil {
 		t.Error("a duplicate key was accepted")
 	}
 	for _, bad := range []string{"", "../x", "a b", strings.Repeat("x", 33)} {
-		if _, err := addDevice(path, bad, key()); err == nil {
+		if _, err := addDevice(path, bad, key(), nil); err == nil {
 			t.Errorf("name %q was accepted", bad)
 		}
 	}
 	if err := removeDevice(path, "phone"); err != nil {
 		t.Fatal(err)
 	}
-	if ip, _ := addDevice(path, "tablet", key()); ip.String() != "10.69.0.2" {
+	if ip, _ := addDevice(path, "tablet", key(), nil); ip.String() != "10.69.0.2" {
 		t.Errorf("a freed address is reused first, got %v", ip)
 	}
 	if err := removeDevice(path, "nobody"); err == nil {
@@ -65,45 +66,66 @@ func TestNextFreeStopsBeforeBroadcast(t *testing.T) {
 	}
 }
 
-func TestNATRulesAreIdempotent(t *testing.T) {
-	u := natUnitContent("eth0", false, "", "")
+// render shows the rules as the commands `firewall up` runs for a rule that isn't there yet.
+func render(rules [][2]string) string {
+	var b strings.Builder
+	for _, r := range rules {
+		add := "-I"
+		if strings.HasPrefix(r[1], "-t nat") || strings.HasPrefix(r[1], "-t mangle") {
+			add = "-A"
+		}
+		b.WriteString(r[0] + " " + strings.Join(ruleArgs(r[1], add), " ") + "\n")
+	}
+	return b.String()
+}
+
+func TestFirewallRules(t *testing.T) {
+	u := render(firewallRules("eth0", false, "", ""))
 	for _, want := range []string{
-		"iptables -t nat -C POSTROUTING -s 10.69.0.0/16 -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING",
-		"iptables -C FORWARD -s 10.69.0.0/16 -j ACCEPT 2>/dev/null || iptables -I FORWARD -s 10.69.0.0/16 -j ACCEPT",
-		"iptables -t nat -D POSTROUTING -s 10.69.0.0/16 -o eth0 -j MASQUERADE 2>/dev/null; true",
+		"iptables -t nat -A POSTROUTING -s 10.69.0.0/16 -o eth0 -j MASQUERADE",
+		"iptables -I FORWARD -s 10.69.0.0/16 -j ACCEPT",
+		"iptables -I FORWARD -s 10.69.0.0/16 -d 169.254.0.0/16 -j DROP",
+		"iptables -I FORWARD -s 10.69.0.0/16 -d 192.168.0.0/16 -j DROP",
 	} {
 		if !strings.Contains(u, want) {
 			t.Errorf("missing %q", want)
 		}
 	}
-	// DROPs come after the ACCEPT in the script, so -I puts them above it
-	if strings.Index(u, "-I FORWARD -s 10.69.0.0/16 -d 169.254.0.0/16 -j DROP") < strings.Index(u, "-I FORWARD -s 10.69.0.0/16 -j ACCEPT") {
+	// DROPs come after the ACCEPT in the list, so -I puts them above it
+	if strings.Index(u, "-d 169.254.0.0/16 -j DROP") < strings.Index(u, "-s 10.69.0.0/16 -j ACCEPT") {
 		t.Error("metadata DROP would end up below the ACCEPT")
 	}
-	if !strings.Contains(u, "-d 192.168.0.0/16 -j DROP") || strings.Contains(natUnitContent("eth0", true, "", ""), "192.168.0.0/16") {
-		t.Error("private networks: blocked by default, allowed with -allow-lan")
-	}
-	if !strings.Contains(natUnitContent("eth0", true, "", ""), "169.254.0.0/16 -j DROP") {
-		t.Error("metadata must stay blocked with -allow-lan")
+	lan := render(firewallRules("eth0", true, "", ""))
+	if strings.Contains(lan, "192.168.0.0/16") || !strings.Contains(lan, "169.254.0.0/16 -j DROP") {
+		t.Error("-allow-lan opens private networks but never the metadata service")
 	}
 	if strings.Contains(u, "ip6tables") {
 		t.Error("IPv6 rules without an IPv6 prefix")
 	}
-	u6 := natUnitContent("eth0", false, "fd12:3456:789a::/64", "eth1")
+	u6 := render(firewallRules("eth0", false, "fd12:3456:789a::/64", "eth1"))
 	for _, want := range []string{
-		"ip6tables -t nat -C POSTROUTING -s fd12:3456:789a::/64 -o eth1 -j MASQUERADE",
+		"ip6tables -t nat -A POSTROUTING -s fd12:3456:789a::/64 -o eth1 -j MASQUERADE",
 		"ip6tables -I FORWARD -s fd12:3456:789a::/64 -d fc00::/7 -j DROP",
 		"ip6tables -I FORWARD -s fd12:3456:789a::/64 -d fd00:ec2::254/128 -j DROP",
 	} {
 		if !strings.Contains(u6, want) {
-			t.Errorf("IPv6 unit misses %q", want)
+			t.Errorf("IPv6 rules miss %q", want)
 		}
 	}
 	if p := randomULA(); !strings.HasPrefix(p, "fd") || !strings.HasSuffix(p, "::/64") || p == randomULA() {
 		t.Errorf("ULA prefix %q", p)
 	}
-	if strings.Contains(u, "%!") || strings.Contains(u6, "%!") {
-		t.Error("formatting error in the unit")
+	if strings.Contains(u+u6, "%!") {
+		t.Error("formatting error in a rule")
+	}
+}
+
+func TestRunArgs(t *testing.T) {
+	a := runArgs(setupInfo{Port: 443, DNS: "1.1.1.1", IPv6Prefix: "fd12:3456:789a::/64", RateMbit: 50, Metrics: "127.0.0.1:9101"})
+	for _, want := range []string{"-listen :443", "-dns 1.1.1.1", "-addr6 fd12:3456:789a::/64", "-rate 50", "-metrics 127.0.0.1:9101"} {
+		if !strings.Contains(a, want) {
+			t.Errorf("run args %q miss %q", a, want)
+		}
 	}
 }
 
@@ -116,6 +138,35 @@ func TestUsableTunnelIP(t *testing.T) {
 	} {
 		if got := s.usableTunnelIP(netip.MustParseAddr(ip)); got != want {
 			t.Errorf("%s: got %v", ip, got)
+		}
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	if newRateLimit(0) != nil || !newRateLimit(0).allow(1<<20, time.Now()) {
+		t.Fatal("0 must mean no limit")
+	}
+	r := newRateLimit(8) // 1 MB/s, burst 256 KB
+	now := time.Now()
+	sent := 0
+	for r.allow(1400, now) {
+		sent += 1400
+	}
+	if sent < 248_000 || sent > 250_000 { // 250 KB of 1,400-byte packets
+		t.Fatalf("burst %d bytes", sent)
+	}
+	if !r.allow(1400, now.Add(10*time.Millisecond)) { // 10 ms refills 10 KB
+		t.Fatal("no refill")
+	}
+}
+
+func TestMetrics(t *testing.T) {
+	var b strings.Builder
+	writeMetrics(&b, Status{Connected: 3, Authorized: 5, Handshakes: 7, Rejected: 2, RxBytes: 100})
+	for _, want := range []string{"wavex_devices_connected 3", "wavex_devices_authorized 5", `wavex_handshakes_total{result="ok"} 7`,
+		`wavex_handshakes_total{result="rejected"} 2`, "wavex_receive_bytes_total 100", "# TYPE wavex_receive_bytes_total counter"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("metrics miss %q", want)
 		}
 	}
 }

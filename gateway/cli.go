@@ -143,6 +143,10 @@ func cli(cmd string, args []string) bool {
 		listCmd(args)
 	case "uninstall":
 		uninstallCmd(args)
+	case "firewall":
+		firewallCmd(args)
+	case "container":
+		containerCmd()
 	default:
 		return false
 	}

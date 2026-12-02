@@ -31,6 +31,15 @@ First public version of WAVEX.
 - **Small handshakes** for networks that drop large datagrams: after two unanswered attempts the device sends its
   init in fragments of at most 700 bytes and gets the response the same way (tested on a path dropping
   datagrams of 1,240 bytes and more).
+- **Per-device speed limits**: `setup -rate MBIT` for every device, `add NAME -rate MBIT` (or `rate_mbit` in
+  peers.json) for one; changes apply to connected devices at once.
+- **Prometheus metrics**: `setup -metrics 127.0.0.1:9101` (off by default; counts only, nothing that identifies a
+  device).
+- **Docker image** `ghcr.io/wavexvpn/wavex-gateway`, configured from the environment (`wavex-gateway container`).
+- `setup` keeps every setting from the last run unless its flag is given, and removes the firewall rules of the
+  old settings when `-allow-lan` or the IPv6 prefix changes. The rules come from `wavex-gateway firewall up|down`.
+- The CLI on `-route-all` follows the network's gateway when the device changes networks.
+- The send path takes a nonce with one atomic add instead of a lock.
 - The client backs off (up to every 2 minutes) when the server stops answering for long, as it does for a device
   that was removed, and says so in its log.
 - Repository laid out by component: `core/`, `gateway/`, `cli/`, `tools/`. The SDK and the apps have their own

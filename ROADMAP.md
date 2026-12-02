@@ -26,6 +26,7 @@ we intend to build it in, and why. Status is kept honest: **done** means built a
 | Anyone can run a server: one-line install, `setup`, `add` / `remove` / `list`, device files | done |
 | Debian and Ubuntu packages (`apt install`), clean remove and purge | done |
 | Devices kept off the server's LAN and the cloud metadata service | done |
+| Per-device speed limits, Prometheus metrics, Docker image | done |
 | Small handshakes (700-byte fragments) for networks that drop large datagrams | done |
 | IPv6 inside the tunnel, and IPv6 blocked (no leak) when a server has none | done |
 | Hardening before 1.0: ML-KEM ciphertext bound into the PSK, extensible handshake options, clock tolerance, handshake timestamps kept across restarts | done |
@@ -62,9 +63,8 @@ In their own repositories: [wavex-sdk](https://github.com/wavexVPN/wavex-sdk) an
 |---|---|
 | TLS or QUIC on port 443 as a fallback transport | Works on networks that block UDP or VPNs. The biggest practical gap versus WireGuard. |
 | Batched sends (UDP GSO), offloads | Receiving is batched already; sending is the remaining gap to kernel speed. |
-| Per-device rate limits and fair sharing | One heavy user can't slow a server for everyone. |
-| Prometheus metrics, health endpoint | Network observability: throughput, sessions, handshakes, errors. |
-| Docker image, `.rpm` packages, an APT repository | Debian and Ubuntu packages are done; a signed APT repository makes upgrades automatic. |
+| Fair sharing between devices | Per-device speed limits are done; fair queueing under congestion is next. |
+| `.rpm` packages, an APT repository | Debian and Ubuntu packages and the Docker image are done; a signed APT repository makes upgrades automatic. |
 | High availability: several gateways per network, client failover | Needs the client side from Phase 2. |
 
 ## Phase 4 — Control plane and enterprise

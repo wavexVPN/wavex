@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -101,6 +102,8 @@ type client struct {
 	cookie   []byte // from the server while it's under load (mac2), valid for CookieLifetime
 	cookieAt time.Time
 	dns      []netip.Addr // resolvers the node pushed in the handshake
+	routeAll bool         // all traffic goes through the tunnel; the node itself is reached through gw
+	gw       string       // the local gateway the route to the node uses (maintain keeps it current)
 	ip6      netip.Addr   // our IPv6 tunnel address, if the node offers IPv6
 
 	// srv is the node. conn is not connected to it: each packet leaves from whatever address this machine has now,
@@ -226,10 +229,8 @@ func up(kp core.KeyPair, server, serverKey, ifname string, routeAll bool) error 
 	_ = exec.Command("ip", "route", "replace", "10.69.0.0/16", "dev", ifname).Run()
 	if routeAll {
 		// Keep the path to the node outside the tunnel, then send everything else in.
-		gw, _ := exec.Command("sh", "-c", "ip route show default | awk '{print $3; exit}'").Output()
-		if len(gw) > 0 {
-			_ = exec.Command("ip", "route", "replace", ra.IP.String()+"/32", "via", string(trim(gw))).Run()
-		}
+		c.routeAll = true
+		c.followGateway()
 		_ = exec.Command("ip", "route", "replace", "0.0.0.0/1", "dev", ifname).Run()
 		_ = exec.Command("ip", "route", "replace", "128.0.0.0/1", "dev", ifname).Run()
 	}
@@ -465,6 +466,9 @@ func (c *client) maintain() {
 	var lastInit, lastKeepalive time.Time
 	warned := false
 	for now := range time.Tick(time.Second) {
+		if c.routeAll && now.Second()%5 == 0 {
+			c.followGateway()
+		}
 		c.mu.Lock()
 		s := c.sess
 		c.mu.Unlock()
@@ -521,11 +525,28 @@ func index() uint32 {
 	return binary.LittleEndian.Uint32(b[:]) | 1
 }
 
-func trim(b []byte) []byte {
-	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == ' ') {
-		b = b[:len(b)-1]
+// followGateway keeps the route to the node going through the network's current gateway. On -route-all everything
+// else goes into the tunnel, so when the device moves to another network (Wi-Fi to mobile data) this route must
+// move too, or the tunnel's own packets would try to enter the tunnel.
+func (c *client) followGateway() {
+	out, _ := exec.Command("ip", "-4", "route", "show", "default").Output()
+	f := strings.Fields(string(out))
+	gw := ""
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == "via" {
+			gw = f[i+1]
+			break
+		}
 	}
-	return b
+	if gw == "" || gw == c.gw {
+		return
+	}
+	if err := exec.Command("ip", "route", "replace", c.srv.IP.String()+"/32", "via", gw).Run(); err == nil {
+		if c.gw != "" {
+			log.Printf("network changed: reaching the node through %s now", gw)
+		}
+		c.gw = gw
+	}
 }
 
 // routeIPv6 sets up IPv6 on the tunnel. With an IPv6 tunnel address it is routed like IPv4. Without one, and with
