@@ -1,0 +1,28 @@
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Wed, 02 Dec 2026 11:22:17 +0000
+Description: WAVEX packages
+Label: WAVEX
+Origin: WAVEX
+Suite: stable
+MD5Sum:
+ 0643983cbcf690f574af7f2c7311db17             1649 main/binary-amd64/Packages
+ e0a8e61e6653cd04fbe73fa723d4cdfd              913 main/binary-amd64/Packages.gz
+ cf96aeb01de1aa8ce935c057f3004ecb             1649 main/binary-arm64/Packages
+ 787a475dc08087d3e9cc85da68b46815              908 main/binary-arm64/Packages.gz
+SHA1:
+ 67a615e95ee760fb9ed49f860c4db5361eb17bef             1649 main/binary-amd64/Packages
+ b6497d509ed2de03f8a5b1bc0e2e7e2a0d75600f              913 main/binary-amd64/Packages.gz
+ d13211497cf96700725f06ade3d315376c6ac18a             1649 main/binary-arm64/Packages
+ d3a5142fe5b736ae0d656088f75f6a94825c0cd1              908 main/binary-arm64/Packages.gz
+SHA256:
+ 0545cb8664f64722be806f7e78d27048a1eeb734abed2077fd34e73f3b3010bd             1649 main/binary-amd64/Packages
+ 5a68c0095bc33484f6062c47dfb316a19ae9898f100395ce921bf6b7d3efb9ef              913 main/binary-amd64/Packages.gz
+ db5d26a1690b15d7498d4b273fbd0e3cfaa10c4b75f4b425655c56005d26a16e             1649 main/binary-arm64/Packages
+ 6cbba6aaa905114464a34e335ab7b6b309d98141b3e05397c76b046d11f39c44              908 main/binary-arm64/Packages.gz
+SHA512:
+ e88d99b1435ebc0e15573716871e449235806db288f2290793c1761572be2d77622af580ff3ed6a0684cf55243f72f756e74de8724b607faa4460fcb9e9fd14b             1649 main/binary-amd64/Packages
+ 43f6c197a8961ff6d34aec16095a2ddbeee60be7f65d35accd0815bc04e761218026497c3fdaa611dc54fe0a4f8535b77cab2d5c7655203781ad0659e8ca2143              913 main/binary-amd64/Packages.gz
+ 4a6df762a9cd32e2be6ad2b00d1088f841a6ea746bd05bfc8af8d790f8e7fc4c7cdd1af72fde678ceebcd9d6715931cba4e212e4ed953983b0ad3e49545763a7             1649 main/binary-arm64/Packages
+ 0ae1062980fb0393c5d205e8b24016db16d937d9ebc9ba6c3f931d26e0c6b8d460f164453e2e3960cbb35af3fd3391c3027ea5575d6509b6e1eea8dde439a646              908 main/binary-arm64/Packages.gz

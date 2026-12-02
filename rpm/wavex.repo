@@ -1,0 +1,7 @@
+[wavex]
+name=WAVEX
+baseurl=https://wavexvpn.github.io/wavex/rpm/$basearch
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://wavexvpn.github.io/wavex/wavex.asc
