@@ -248,6 +248,14 @@ func up(kp core.KeyPair, server, serverKey, ifname string, routeAll bool) error 
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
+		c.mu.Lock()
+		s := c.sess
+		c.mu.Unlock()
+		if s != nil { // tell the gateway, so it frees the session now
+			if bye, err := s.Seal(core.Goodbye, time.Now()); err == nil {
+				_, _ = c.conn.WriteToUDP(bye, c.srv)
+			}
+		}
 		undo()
 		os.Exit(0)
 	}()
