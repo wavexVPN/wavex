@@ -32,12 +32,30 @@ import (
 	"github.com/wavexvpn/wavex/core/tun"
 )
 
+func usage() {
+	fmt.Fprint(os.Stderr, `usage: wavex <command>
+
+  up -config NAME.wavex [-route-all]     connect, with the device file from wavex-gateway add
+  up -key FILE -server HOST:PORT -server-key KEY [-route-all]
+                                         connect with a key file instead of a device file
+  genkey -key FILE                       create this device's key; prints the public key for the server
+  version                                print the version
+
+  -route-all   send all IPv4 traffic through the tunnel (without it: only the tunnel network)
+  -tun NAME    TUN interface (default wavex0)
+
+The server side is wavex-gateway. Stop the tunnel with Ctrl+C.
+`)
+}
+
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: wavex up -config NAME.wavex [-route-all] | up -key FILE -server HOST:PORT -server-key KEY | genkey -key FILE | version")
+		usage()
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case "help", "-h", "-help", "--help":
+		usage()
 	case "version", "-v", "-V", "--version":
 		fmt.Println("wavex", version)
 	case "genkey":
@@ -66,6 +84,8 @@ func main() {
 			log.Fatal(err)
 		}
 	default:
+		fmt.Fprintf(os.Stderr, "wavex: unknown command %q\n\n", os.Args[1])
+		usage()
 		os.Exit(2)
 	}
 }
