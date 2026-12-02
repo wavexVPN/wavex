@@ -17,6 +17,25 @@ Description: WAVEX gateway: run your own post-quantum VPN server
  This package is the server and its operator command. After installing, run
  'sudo wavex-gateway setup', then 'sudo wavex-gateway add NAME' for each device.
 
+Package: wavex-gateway
+Architecture: arm64
+Version: 0.2.0
+Priority: optional
+Section: net
+Maintainer: WAVEX maintainers <nazrul.devs@gmail.com>
+Depends: iptables, iproute2, systemd
+Filename: pool/main/wavex-gateway_0.2.0_arm64.deb
+Size: 2350592
+MD5sum: 2065f7a3bc357afe8c85e13c9e18dd53
+SHA1: 72cadd5f9f60f96d9e9d21294980db51437934ee
+SHA256: bb8a0207a3280bbaee2cee0914362dd8fe8e1b2e50963e64f0a47d05c860edf4
+SHA512: cc75daea0c48bc63cf8495428a9de7a072b25fb9ff9fccf360333c87db0060fc7494d52983b292ec0f16a481486666aa3ea9f3dc189820ecfea15962eb9943d6
+Homepage: https://github.com/wavexVPN/wavex
+Description: WAVEX gateway: run your own post-quantum VPN server
+ WAVEX is a source-available VPN protocol with a hybrid X25519 + ML-KEM-768 handshake.
+ This package is the server and its operator command. After installing, run
+ 'sudo wavex-gateway setup', then 'sudo wavex-gateway add NAME' for each device.
+
 Package: wavex
 Architecture: arm64
 Version: 0.1.0
@@ -30,6 +49,24 @@ MD5sum: 066f0407e068d263a4ee7c556107efbf
 SHA1: 7221950cd6b3fbff57f55ae885edc20b7ceb792c
 SHA256: cd4b5209b4b8643853012e30c20bdff3f62ee9da305613191436478bdbd7371a
 SHA512: 10122176fdba230edc3599a3d7e88ff921d36ab11522d0d16c3b13dc3ec8e8d78fc61ac5d059683fe8078b8c00a2d9ed1031e3cbabf633c1c8d4420641282ac5
+Homepage: https://github.com/wavexVPN/wavex
+Description: WAVEX command-line client
+ Connects a Linux machine to a WAVEX gateway: 'sudo wavex up -config NAME.wavex'.
+ For servers, routers and testing; the desktop and mobile apps are WAVEX Connect.
+
+Package: wavex
+Architecture: arm64
+Version: 0.2.0
+Priority: optional
+Section: net
+Maintainer: WAVEX maintainers <nazrul.devs@gmail.com>
+Depends: iproute2
+Filename: pool/main/wavex_0.2.0_arm64.deb
+Size: 1205386
+MD5sum: b240a32481d4d901d886357285f74194
+SHA1: 9e9135e98da29460b621957cad807e69afa9d997
+SHA256: b316e9de9a889180f1c5f006e419b1648faa3b922d41a4ab2d36a8af7ccdd0d3
+SHA512: f9e4d44e6642011d8302b1575c9adadf2981a2dfa2f6eee8a81c0a570e4046043a632257c1dd9deaee5eaee7f930d44455690f8654ea4bf750b907c31dc55622
 Homepage: https://github.com/wavexVPN/wavex
 Description: WAVEX command-line client
  Connects a Linux machine to a WAVEX gateway: 'sudo wavex up -config NAME.wavex'.
