@@ -1,0 +1,62 @@
+# Publishes a release's packages to the signed apt and dnf/yum repository at https://wavexvpn.github.io/wavex/
+# (the gh-pages branch). Runs after every release; to publish one again: Actions > packages > Run workflow.
+# The release is checked against its Sigstore signature before anything is built from it.
+name: packages
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write # push to gh-pages
+
+concurrency:
+  group: packages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: site
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq apt-utils createrepo-c rpm
+      - uses: sigstore/cosign-installer@v3
+      - name: Download and verify the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist && cd dist
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'wavex*-linux-*' -p '*.deb' -p SHA256SUMS -p SHA256SUMS.sigstore.json
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$TAG" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+      - name: Build the RPMs
+        run: for arch in amd64 arm64; do sh packaging/rpm/build.sh "$TAG" $arch dist dist; done
+      - name: Sign and update the repository
+        env:
+          SIGNING_KEY: ${{ secrets.PKG_SIGNING_KEY }}
+        run: |
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          sh packaging/repo/update.sh site dist https://wavexvpn.github.io/wavex
+      - name: Publish
+        run: |
+          cd site
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Packages for $TAG"
+          git push -q origin gh-pages

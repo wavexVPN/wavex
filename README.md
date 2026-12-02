@@ -37,13 +37,26 @@ Where it is going, and in what order: [ROADMAP.md](ROADMAP.md).
 
 ## Run your own server
 
-On **Debian or Ubuntu**, install the package from the [latest release](https://github.com/wavexVPN/wavex/releases/latest)
-and set the server up:
+On **Debian or Ubuntu**, add the WAVEX apt repository once, then install and set the server up:
 
 ```sh
-sudo apt install ./wavex-gateway_*_amd64.deb      # arm64 too; apt brings iptables and iproute2
-sudo wavex-gateway setup                          # or: setup -endpoint vpn.example.com -port 443
+curl -fsSL https://wavexvpn.github.io/wavex/wavex.asc | sudo gpg --dearmor -o /usr/share/keyrings/wavex.gpg
+echo "deb [signed-by=/usr/share/keyrings/wavex.gpg] https://wavexvpn.github.io/wavex/apt stable main"   | sudo tee /etc/apt/sources.list.d/wavex.list
+sudo apt update && sudo apt install wavex-gateway        # amd64 and arm64; the client is: apt install wavex
+sudo wavex-gateway setup                                  # or: setup -endpoint vpn.example.com -port 443
 ```
+
+On **Fedora, RHEL, Rocky, Alma or Amazon Linux** (dnf or yum):
+
+```sh
+sudo curl -fsSL -o /etc/yum.repos.d/wavex.repo https://wavexvpn.github.io/wavex/rpm/wavex.repo
+sudo dnf install wavex-gateway                            # or: yum install wavex-gateway; the client is: wavex
+sudo wavex-gateway setup
+```
+
+The packages and the repository are signed with the WAVEX packages key (fingerprint
+`C9B6 CFA8 0AC4 3526 A327  3831 C8C5 29A2 C946 EB9A`); `apt upgrade` / `dnf upgrade` bring new releases.
+The `.deb` files are also attached to each [release](https://github.com/wavexVPN/wavex/releases/latest).
 
 On **any other Linux with systemd**, one line does both:
 
@@ -74,18 +87,18 @@ address follows from its IPv4 one (`10.69.0.2` is `…::a45:2`). Without IPv6 on
 `-route-all` blocks IPv6 while connected, so its traffic can't leave around the tunnel.
 
 ```sh
-sudo wavex-gateway add phone          # allow a device; writes phone.wavex (its key, the server and the server key)
+sudo wavex-gateway add phone          # allow a device named "phone" (any name: laptop, office-pc…); writes phone.wavex
 sudo wavex up -config phone.wavex -route-all     # on the device (Linux), with wavex from the same release
 sudo wavex-gateway list               # devices allowed;  remove NAME revokes one at once
 sudo wavex-gateway status             # the server at a glance;  users, monitor, logs: see below
 ```
 
-`phone.wavex` holds the device's private key: move it to the device and delete it from the server. A device can
+The name is yours to pick, one per device. `phone.wavex` holds the device's private key: move it to the device and delete it from the server. A device can
 also make its own key (`wavex genkey`) and you add only its public key: `wavex-gateway add phone -key PUBLICKEY`.
-On Debian or Ubuntu devices, `sudo apt install ./wavex_*_amd64.deb` installs the `wavex` command.
+On Linux devices, `sudo apt install wavex` or `sudo dnf install wavex` (from the repository above) installs the `wavex` command.
 
 `sudo apt remove wavex-gateway` stops the server and removes its firewall rules but keeps the node key and devices;
-`apt purge` deletes those too. Without the package: `sudo wavex-gateway uninstall [-purge]`.
+`apt purge` deletes those too (`dnf remove` keeps them). Without the package: `sudo wavex-gateway uninstall [-purge]`.
 
 ---
 

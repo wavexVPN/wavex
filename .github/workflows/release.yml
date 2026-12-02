@@ -73,3 +73,11 @@ jobs:
           tags: |
             ghcr.io/wavexvpn/wavex-gateway:${{ github.ref_name }}
             ghcr.io/wavexvpn/wavex-gateway:latest
+
+  # the apt and dnf/yum repository (https://wavexvpn.github.io/wavex/)
+  packages:
+    needs: release
+    uses: ./.github/workflows/packages.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
