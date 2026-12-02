@@ -2,8 +2,9 @@
 
 **Open Networking. Private by Design.**
 
-An open-source VPN protocol built by WAVEINNO. Status: pre-1.0 and **not yet independently audited**; see
-[Status and roadmap](#status-and-roadmap).
+A source-available VPN protocol built by WAVEINNO: free to run for yourself and your organization, and open source
+(Apache-2.0) four years after each release; see [Licence](#licence). Status: pre-1.0 and **not yet independently
+audited**; see [Status and roadmap](#status-and-roadmap).
 
 **WAVEX is small, fast, quiet to the internet, and post-quantum from the first packet.**
 
@@ -75,7 +76,7 @@ docker exec wavex wavex-gateway add phone -o - > phone.wavex
 ```
 
 The container also reads `WAVEX_PORT`, `WAVEX_DNS`, `WAVEX_ALLOW_LAN=1`, `WAVEX_IPV6=on`, `WAVEX_RATE` (Mbit/s per
-device) and `WAVEX_METRICS` (e.g. `:9101`).
+device), `WAVEX_METRICS` (e.g. `:9101`) and `WAVEX_TELEMETRY=off` ([telemetry](#telemetry)).
 
 `setup` creates the node key, starts the service, sets up NAT to the internet and opens the UDP port (51900; open it
 in your cloud firewall too). Devices get the internet, not your network: they can't reach each other, the private
@@ -327,6 +328,31 @@ Being precise about the limits is part of being secure:
   client addresses, tunnel IPs, destinations or traffic. It publishes only a count of live sessions for the node's
   heartbeat.
 - Private keys are written with mode `0600`.
+- **Anonymous telemetry**, on by default and easy to switch off: see below.
+
+## Telemetry
+
+So the project can see how WAVEX is used, a gateway sends one small, anonymous ping to
+`https://telemetry.wavevpn.me/v1/ping` a few minutes after it starts and then once a day. This is all it sends:
+
+| Field | Example | Meaning |
+|---|---|---|
+| `id` | `4f1c2a9e-…` | A random id made on first start (`/var/lib/wavex/install-id`). Not derived from any key. |
+| `version`, `os`, `arch` | `v0.2.0`, `Ubuntu 24.04`, `amd64` | What runs |
+| `devices`, `connected` | `12`, `3` | How many devices are authorized, and connected right now |
+| `uptime_h` | `5` | Hours since the server started |
+| `container`, `ipv6` | `false`, `true` | Whether it runs in a container, and with IPv6 |
+
+Never addresses (of the server or of devices), keys, device names, destinations or traffic. The receiving end keeps
+the country the ping came from, not the address. It is never retried more often, and a failed ping changes nothing.
+
+**Switch it off** with any one of:
+
+```sh
+sudo wavex-gateway setup -telemetry off     # kept across later setups (on turns it back on)
+wavex-gateway run -telemetry=false …        # when you run it by hand
+docker run -e WAVEX_TELEMETRY=off …         # the container; WAVEX_TELEMETRY=off works for any of them
+```
 
 ## Managing a server: the `wavex-gateway` command
 
@@ -412,6 +438,20 @@ WAVEX v1 is complete as a protocol and runs in production-like tests (2,000 devi
 not yet had an independent security audit.** The primitives are standard, but the composition is new, and new
 compositions deserve outside eyes before they carry anyone's traffic. The plan, phase by phase, is in
 [ROADMAP.md](ROADMAP.md); how to report a vulnerability is in [SECURITY.md](SECURITY.md).
+
+## Licence
+
+WAVEX v0.2.0 and later are under the **Business Source License 1.1** ([LICENSE](LICENSE)):
+
+- **Free** to read, change and run, for yourself, your household, your organization's own staff and devices, and for
+  anyone free of charge.
+- **A commercial licence from WAVEINNO** is needed to sell a VPN or network-access service built on WAVEX, or to put
+  WAVEX inside a product you sell. Ask at [waveinno.com](https://waveinno.com).
+- **Each version becomes Apache-2.0** on its Change Date, four years after its release (v0.2.0: 2030-12-02).
+- **v0.1.0 stays Apache-2.0**, as it was released.
+
+The names WAVEX and WAVEX Connect and the logo are trademarks of WAVEINNO: see [TRADEMARKS.md](TRADEMARKS.md).
+Contributions are welcome under the [contributor agreement](CLA.md).
 
 ## Running it by hand
 

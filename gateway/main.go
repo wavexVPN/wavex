@@ -85,6 +85,7 @@ func main() {
 		fs.IntVar(&cfg.rate, "rate", 0, "speed limit per device, Mbit/s in each direction (0: none; rate_mbit in peers.json overrides it)")
 		fs.StringVar(&cfg.metrics, "metrics", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9101 (empty: off)")
 		fs.IntVar(&cfg.workers, "workers", runtime.NumCPU(), "sockets and TUN queues (one per core)")
+		fs.BoolVar(&cfg.telemetry, "telemetry", true, "anonymous daily ping: version, OS, device counts; no addresses or keys (WAVEX_TELEMETRY=off also stops it)")
 		_ = fs.Parse(os.Args[2:])
 		var err error
 		if cfg.dns, err = parseDNS(*dns); err != nil {
@@ -107,6 +108,7 @@ var version = "dev" // set at release: -ldflags "-X main.version=v1.0.0"
 type config struct {
 	key, peers, listen, ifname, addr, addr6, stats, logging, control, state, metrics string
 	workers, rate                                                                    int
+	telemetry                                                                        bool
 	dns                                                                              []netip.Addr
 }
 
@@ -241,6 +243,9 @@ func run(cfg config) error {
 
 	go s.housekeeping()
 	go s.serveControl()
+	if telemetryOn(cfg.telemetry) {
+		go s.telemetryLoop(stateDirOf(cfg.state), cfg.addr6 != "")
+	}
 	if cfg.metrics != "" {
 		go s.serveMetrics(cfg.metrics)
 	}

@@ -28,7 +28,7 @@ Name: $name
 Version: $version
 Release: 1
 Summary: $summary
-License: Apache-2.0
+License: BUSL-1.1
 URL: https://github.com/wavexVPN/wavex
 Requires: $requires
 # prebuilt static Go binaries: nothing to strip or debug-split
@@ -65,7 +65,7 @@ fi"
 
 package wavex-gateway "(iptables-nft or iptables), iproute, systemd" \
   "WAVEX gateway: run your own post-quantum VPN server" \
-  "WAVEX is an open-source VPN protocol with a hybrid X25519 + ML-KEM-768 handshake.
+  "WAVEX is a source-available VPN protocol with a hybrid X25519 + ML-KEM-768 handshake.
 This package is the server and its operator command. After installing, run
 'sudo wavex-gateway setup', then 'sudo wavex-gateway add NAME' for each device." \
   "$gateway_scripts"

@@ -40,4 +40,6 @@ extend one.
 - Sign off each commit (`git commit -s`): it certifies you may contribute the change under the project's licence
   ([Developer Certificate of Origin](https://developercertificate.org/)).
 
-By contributing you agree that your contribution is licensed under Apache-2.0, like the rest of WAVEX.
+Contributions need the [WAVEX Contributor License Agreement](CLA.md): add the line it gives to your pull request's
+description. It lets WAVEINNO keep offering WAVEX under the Business Source License, under Apache-2.0 after each
+version's Change Date, and under commercial licences, with your work included. You keep your copyright.

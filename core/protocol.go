@@ -1,4 +1,4 @@
-// Package core is WAVEX Core, the protocol engine of WAVEX, an open-source VPN protocol. Open Networking. Private by Design.
+// Package core is WAVEX Core, the protocol engine of WAVEX, a source-available VPN protocol. Open Networking. Private by Design.
 //
 // v1 wire protocol (UDP):
 //

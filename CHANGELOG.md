@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.0
+
+- **Licence: Business Source License 1.1** from this version ([LICENSE](LICENSE)). Free for your own use, your
+  organization's and anyone's free of charge; selling a service or product built on WAVEX needs a commercial
+  licence. Each version becomes Apache-2.0 four years after its release (this one on 2030-12-02). v0.1.0 stays
+  Apache-2.0. Also [TRADEMARKS.md](TRADEMARKS.md) and a [contributor agreement](CLA.md).
+- **Anonymous telemetry**: a gateway pings `telemetry.wavevpn.me` a few minutes after it starts and daily: version,
+  OS, architecture, device counts, a random install id; never addresses or keys. Off with `setup -telemetry off`,
+  `run -telemetry=false` or `WAVEX_TELEMETRY=off`. See [Telemetry](README.md#telemetry).
+- **apt and dnf/yum repository** (since v0.1.0's packages workflow): `apt install wavex-gateway`,
+  `dnf install wavex-gateway`, with `.rpm` packages for Fedora, RHEL, Rocky, Alma and Amazon Linux.
+
 ## v0.1.0 — 2026-12-02
 
 First public version of WAVEX.

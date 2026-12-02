@@ -25,6 +25,7 @@ import (
 //	WAVEX_ALLOW_LAN  1: devices may reach private networks behind the server
 //	WAVEX_IPV6       on: IPv6 inside the tunnel  WAVEX_RATE     Mbit/s per device (0: none)
 //	WAVEX_METRICS    Prometheus address, e.g. :9101
+//	WAVEX_TELEMETRY  off: no anonymous daily ping
 func containerCmd() {
 	if err := container(); err != nil {
 		fail(err)

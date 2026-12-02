@@ -2,6 +2,8 @@
 set -e
 
 if [ "$1" = "configure" ]; then
+  echo "WAVEX sends an anonymous daily ping (version, OS, device counts; no addresses or keys)."
+  echo "Turn it off: sudo wavex-gateway setup -telemetry off   (details: https://github.com/wavexVPN/wavex#telemetry)"
   if [ -f /etc/wavex/gateway.json ]; then
     # An upgrade of a server that is already set up. A server first installed with install.sh runs its own copy
     # from /usr/local/bin: point it at this package's binary so apt upgrades take effect.

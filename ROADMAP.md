@@ -31,7 +31,7 @@ we intend to build it in, and why. Status is kept honest: **done** means built a
 | IPv6 inside the tunnel, and IPv6 blocked (no leak) when a server has none | done |
 | Hardening before 1.0: ML-KEM ciphertext bound into the PSK, extensible handshake options, clock tolerance, handshake timestamps kept across restarts | done |
 | Operator commands: status, users, monitor, logs, debug logging with automatic switch-off | done |
-| Apache-2.0 licence, CI (vet, race tests, fuzzing), release workflow with checksums | done |
+| Licence (Apache-2.0 for v0.1.0; BSL 1.1 from v0.2.0), CI (vet, race tests, fuzzing), release workflow with checksums | done |
 
 ## Phase 1 — Trust · next
 
@@ -71,7 +71,7 @@ In their own repositories: [wavex-sdk](https://github.com/wavexVPN/wavex-sdk) an
 
 | | Notes |
 |---|---|
-| **Self-hosted control plane** with a REST API: devices, gateways, keys, policies | Open source, so no one depends on WAVEINNO to run a network. |
+| **Self-hosted control plane** with a REST API: devices, gateways, keys, policies | Self-hostable, so no one depends on WAVEINNO to run a network. |
 | Zero-configuration enrollment and intelligent gateway selection | Latency, loss, load and availability measured, not guessed from distance. |
 | Multi-tenant networking | Several organisations on one infrastructure, isolated. |
 | Zero Trust access: policy by user, device, identity | Needs identity providers (OIDC, SAML) in the control plane. |
@@ -93,9 +93,9 @@ In their own repositories: [wavex-sdk](https://github.com/wavexVPN/wavex-sdk) an
 
 - **Rust.** A Rust implementation would be the natural second, independent implementation, which is what the
   interoperability suite needs. It would be a reimplementation from the spec, not a wrapper.
-- **Licences.** WAVEX is Apache-2.0, and its Go dependencies are BSD-3-Clause. A future Linux kernel module would
-  have to be GPL-2.0 (Apache-2.0 is not compatible with GPLv2), so it would be licensed separately, as WireGuard
-  does.
+- **Licences.** WAVEX is BSL 1.1 from v0.2.0 (Apache-2.0 four years after each release; v0.1.0 is Apache-2.0),
+  and its Go dependencies are BSD-3-Clause. A future Linux kernel module would have to be GPL-2.0, so it would be
+  licensed separately, as WireGuard does.
 - **What we will not claim** until it is true: that WAVEX is audited, formally verified, or faster than a
   protocol we haven't measured it against.
 

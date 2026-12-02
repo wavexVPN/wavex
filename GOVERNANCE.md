@@ -1,6 +1,7 @@
 # Governance
 
-WAVEX is an open-source project started by WAVEINNO. Today WAVEINNO's maintainers review and merge changes. The
+WAVEX is a source-available project started by WAVEINNO (Business Source License 1.1; each version becomes
+Apache-2.0 four years after its release). Today WAVEINNO's maintainers review and merge changes. The
 aim is an independent technical steering group once people outside WAVEINNO maintain parts of the project.
 
 ## Roles

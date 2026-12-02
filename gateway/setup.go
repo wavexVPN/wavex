@@ -62,13 +62,14 @@ type peerDoc struct {
 // setupInfo is /etc/wavex/gateway.json: everything setup decided. Running setup again keeps each setting unless
 // its flag is given, so a re-run never quietly changes a port, the DNS servers or devices' addresses.
 type setupInfo struct {
-	Endpoint   string `json:"endpoint"`              // host:port devices connect to
-	Port       int    `json:"port,omitempty"`        // UDP port the server listens on
-	DNS        string `json:"dns,omitempty"`         // DNS servers sent to devices
-	AllowLAN   bool   `json:"allow_lan,omitempty"`   // devices may reach private networks behind the server
-	IPv6Prefix string `json:"ipv6_prefix,omitempty"` // the tunnel's IPv6 /64, kept so devices keep their addresses
-	RateMbit   int    `json:"rate_mbit,omitempty"`   // default speed limit per device and direction (0: none)
-	Metrics    string `json:"metrics,omitempty"`     // Prometheus listen address (empty: off)
+	Endpoint   string `json:"endpoint"`                // host:port devices connect to
+	Port       int    `json:"port,omitempty"`          // UDP port the server listens on
+	DNS        string `json:"dns,omitempty"`           // DNS servers sent to devices
+	AllowLAN   bool   `json:"allow_lan,omitempty"`     // devices may reach private networks behind the server
+	IPv6Prefix string `json:"ipv6_prefix,omitempty"`   // the tunnel's IPv6 /64, kept so devices keep their addresses
+	RateMbit   int    `json:"rate_mbit,omitempty"`     // default speed limit per device and direction (0: none)
+	Metrics    string `json:"metrics,omitempty"`       // Prometheus listen address (empty: off)
+	NoPing     bool   `json:"telemetry_off,omitempty"` // the anonymous daily ping is switched off
 }
 
 func setupCmd(args []string) {
@@ -80,6 +81,7 @@ func setupCmd(args []string) {
 	ipv6 := fs.String("ipv6", "auto", "IPv6 inside the tunnel: auto (when this server has IPv6 internet; kept once on), on or off")
 	rate := fs.Int("rate", 0, "speed limit per device, Mbit/s in each direction (0: none; add -rate sets one device)")
 	metrics := fs.String("metrics", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9101 (empty: off)")
+	telemetry := fs.String("telemetry", "", "anonymous daily ping (version, OS, device counts; no addresses or keys): on or off (kept)")
 	_ = fs.Parse(args)
 	if *ipv6 != "auto" && *ipv6 != "on" && *ipv6 != "off" {
 		fail(fmt.Errorf("-ipv6: auto, on or off, not %q", *ipv6))
@@ -104,6 +106,16 @@ func setupCmd(args []string) {
 	}
 	if given["metrics"] {
 		info.Metrics = *metrics
+	}
+	if given["telemetry"] {
+		switch *telemetry {
+		case "on":
+			info.NoPing = false
+		case "off":
+			info.NoPing = true
+		default:
+			fail(fmt.Errorf("-telemetry: use on or off"))
+		}
 	}
 	switch {
 	case given["endpoint"]:
@@ -223,14 +235,22 @@ func setup(prev, info setupInfo, ipv6 string) error {
   IPv6       %s
   speed      %s
   metrics    %s
+  telemetry  %s
 
   Add a device:      sudo wavex-gateway add phone
   Then on it:        sudo wavex up -config phone.wavex -route-all
   Check the server:  sudo wavex-gateway status
 
 `, info.Endpoint, core.EncodeKey(kp.Public), cmp.Or(info.IPv6Prefix, "off (this server has no IPv6 route; devices on -route-all block IPv6)"),
-		limit, cmp.Or(info.Metrics, "off"))
+		limit, cmp.Or(info.Metrics, "off"), pingState(info.NoPing))
 	return nil
+}
+
+func pingState(off bool) string {
+	if off {
+		return "off"
+	}
+	return "on: an anonymous daily ping (version, OS, device counts; no addresses or keys). Off: setup -telemetry off"
 }
 
 // enableForwarding turns on IP forwarding now, without the sysctl command (minimal Debian has none). A setting
@@ -262,6 +282,9 @@ func runArgs(info setupInfo) string {
 	}
 	if info.Metrics != "" {
 		a += " -metrics " + info.Metrics
+	}
+	if info.NoPing {
+		a += " -telemetry=false"
 	}
 	return a
 }

@@ -26,8 +26,9 @@ Source: https://github.com/wavexVPN/wavex
 
 Files: *
 Copyright: WAVEINNO and the WAVEX contributors
-License: Apache-2.0
- On Debian systems the full text is in /usr/share/common-licenses/Apache-2.0.
+License: BUSL-1.1
+ Business Source License 1.1: https://github.com/wavexVPN/wavex/blob/main/LICENSE
+ Free for your own and non-commercial use; each version becomes Apache-2.0 four years after its release.
 EOF
   cat > "$root/DEBIAN/control" <<EOF
 Package: $name
@@ -53,7 +54,7 @@ EOF
 
 package wavex-gateway wavex-gateway "iptables, iproute2, systemd" \
   "WAVEX gateway: run your own post-quantum VPN server" \
-  " WAVEX is an open-source VPN protocol with a hybrid X25519 + ML-KEM-768 handshake.
+  " WAVEX is a source-available VPN protocol with a hybrid X25519 + ML-KEM-768 handshake.
  This package is the server and its operator command. After installing, run
  'sudo wavex-gateway setup', then 'sudo wavex-gateway add NAME' for each device."
 
