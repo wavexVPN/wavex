@@ -1,0 +1,625 @@
+//go:build linux
+
+// wavex-gateway — the WAVEX node service (UDP, Linux TUN), and the `wavex` command that manages it.
+//
+//	wavex-gateway genkey -key /etc/wavex/server.key     # create the node key, print the public key
+//	wavex-gateway run -key … -peers /etc/wavex/peers.json [-listen :51900,:443] [-dns 1.1.1.1,9.9.9.9]
+//	wavex status | users | monitor | logs [-f] | start | stop | restart | debug on|off     (see cli.go)
+//
+// peers.json lists the authorized devices: {"peers":[{"public_key":"…","ip":"10.69.0.2"}]}. Write it by hand or
+// from your own control plane; it is re-read when it changes and removed peers lose their sessions at once.
+// Live counts go to -stats (JSON) for monitoring.
+//
+// Throughput: one UDP socket (SO_REUSEPORT) and one TUN queue per core, each read by its own goroutine with its own
+// buffers. The per-packet lookups are lock-free, and handshakes (public-key work, ~2 ms) run in their own worker
+// pool, so a burst of thousands of devices connecting at once never stalls the traffic of devices already connected.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/net/ipv6"
+	"golang.org/x/sys/unix"
+
+	"github.com/wavexvpn/wavex/core"
+	"github.com/wavexvpn/wavex/core/tun"
+)
+
+const (
+	socketBuffer   = 7 << 20 // like wireguard-go: absorbs bursts at gigabit rates
+	loadThreshold  = 200     // handshakes per second above which a cookie (mac2) is required
+	maxLimiterKeys = 65536   // per-address handshake buckets kept at most
+	batchSize      = 64      // datagrams read per system call (recvmmsg)
+	handshakeQueue = 4096    // handshakes waiting for a worker; beyond this they're dropped (the client retries)
+	perAddrBurst   = 200     // handshakes one address may start at once while the node is busy
+	perAddrRate    = 100     // … and per second after that (~22% of one core even if all are a flood)
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "version", "-v", "--version":
+		fmt.Println("wavex-gateway", version)
+	case "genkey":
+		fs := flag.NewFlagSet("genkey", flag.ExitOnError)
+		key := fs.String("key", "/etc/wavex/server.key", "private key file")
+		_ = fs.Parse(os.Args[2:])
+		kp, err := core.WriteKeyFile(*key)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(core.EncodeKey(kp.Public))
+	case "run":
+		fs := flag.NewFlagSet("run", flag.ExitOnError)
+		cfg := config{}
+		fs.StringVar(&cfg.key, "key", "/etc/wavex/server.key", "private key file")
+		fs.StringVar(&cfg.peers, "peers", "/etc/wavex/peers.json", "authorized devices (by hand or from your control plane)")
+		fs.StringVar(&cfg.listen, "listen", ":51900", "UDP addresses, comma-separated (e.g. :51900,:443 for networks that only let UDP 443 through)")
+		dns := fs.String("dns", "1.1.1.1,9.9.9.9", "DNS servers sent to devices in the handshake (IPv4, comma-separated, up to 4; empty: none)")
+		fs.StringVar(&cfg.ifname, "tun", "wavex0", "TUN interface")
+		fs.StringVar(&cfg.addr, "addr", "10.69.0.1/16", "interface address")
+		fs.StringVar(&cfg.stats, "stats", "/run/wavex/stats.json", "live counts for monitoring (JSON)")
+		fs.StringVar(&cfg.logging, "logging", "/etc/wavex/logging.json", `log switches: {"server":true,"handshakes":false}`)
+		fs.StringVar(&cfg.control, "control", defaultControl, "control socket for the wavex command (root only)")
+		fs.IntVar(&cfg.workers, "workers", runtime.NumCPU(), "sockets and TUN queues (one per core)")
+		_ = fs.Parse(os.Args[2:])
+		var err error
+		if cfg.dns, err = parseDNS(*dns); err != nil {
+			log.Fatal(err)
+		}
+		cfg.workers = max(1, min(cfg.workers, 16))
+		if err := run(cfg); err != nil {
+			log.Fatal(err)
+		}
+	default:
+		if !cli(os.Args[1], os.Args[2:]) {
+			usage()
+			os.Exit(2)
+		}
+	}
+}
+
+var version = "dev" // set at release: -ldflags "-X main.version=v1.0.0"
+
+type config struct {
+	key, peers, listen, ifname, addr, stats, logging, control string
+	workers                                                   int
+	dns                                                       []netip.Addr
+}
+
+type peer struct {
+	key      [32]byte
+	ip       netip.Addr
+	mu       sync.Mutex
+	current  *core.Session // sends and receives
+	previous *core.Session // receives only, briefly: in-flight packets under the old keys still decrypt
+	next     *core.Session // from the newest handshake, used once the client proves it has the keys
+	endpoint *net.UDPAddr
+	conn     *net.UDPConn // the socket the client reaches us on (keeps its packets on one core)
+	since    time.Time    // first handshake of this connection
+
+	lastHandshake atomic.Int64 // unix seconds
+	rx, tx        atomic.Uint64
+}
+
+type server struct {
+	cfg   config
+	conns []*net.UDPConn
+	tuns  []*os.File
+	resp  *core.Responder
+	pub   string
+	self  netip.Addr   // the node's own tunnel address (devices may reach it: ping, DNS on the node)
+	pool  netip.Prefix // the tunnel network: devices may not reach each other inside it
+
+	// Read on every packet, so lock-free: tunnel IP → peer and session index → peer.
+	byIP    sync.Map
+	byIndex sync.Map
+
+	mu        sync.Mutex // handshakes, housekeeping, the peer list
+	allowed   map[[32]byte]netip.Addr
+	names     map[[32]byte]string // from peers.json, for the operator's eyes only
+	byKey     map[[32]byte]*peer
+	limiter   map[string]*bucket
+	peersMod  time.Time
+	peersLoad sync.Mutex
+
+	hsQueue  chan handshakeJob
+	hsSecond atomic.Int64 // the second the handshake count below belongs to
+	hsCount  atomic.Int64 // handshakes seen in that second, for "under load"
+
+	started                              time.Time
+	hsOK, hsRejected, hsDropped, cookies atomic.Uint64
+	rxBytes, txBytes, rxPkts, txPkts     atomic.Uint64
+	logs                                 logSwitches
+}
+
+type handshakeJob struct {
+	conn *net.UDPConn
+	pkt  []byte
+	from *net.UDPAddr
+	at   time.Time
+}
+
+func (s *server) Authorize(k [32]byte) (netip.Addr, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ip, ok := s.allowed[k]
+	return ip, ok
+}
+
+func run(cfg config) error {
+	// A VPN server allocates small, short-lived buffers at packet rate: collect garbage less often (more headroom,
+	// far less GC CPU), with a memory ceiling so a busy node still can't grow without bound.
+	debug.SetGCPercent(400)
+	debug.SetMemoryLimit(1 << 30)
+
+	kp, err := core.LoadKeyFile(cfg.key)
+	if err != nil {
+		return fmt.Errorf("node key: %w (create it with: wavex-gateway genkey)", err)
+	}
+	tuns, err := tun.OpenQueues(cfg.ifname, cfg.workers)
+	if err != nil {
+		return err
+	}
+	if err := tun.Configure(cfg.ifname, cfg.addr, core.TunnelMTU); err != nil {
+		return err
+	}
+	tunnel, err := netip.ParsePrefix(cfg.addr)
+	if err != nil {
+		return fmt.Errorf("-addr: %w", err)
+	}
+	var conns []*net.UDPConn
+	for _, a := range strings.Split(cfg.listen, ",") {
+		cs, err := listenAll(strings.TrimSpace(a), cfg.workers)
+		if err != nil {
+			return err
+		}
+		conns = append(conns, cs...)
+	}
+	s := &server{
+		cfg: cfg, conns: conns, tuns: tuns, pub: core.EncodeKey(kp.Public), started: time.Now(), self: tunnel.Addr(), pool: tunnel.Masked(),
+		byKey: map[[32]byte]*peer{}, limiter: map[string]*bucket{}, hsQueue: make(chan handshakeJob, handshakeQueue),
+	}
+	s.resp = &core.Responder{Static: kp, Auth: s, DNS: cfg.dns}
+	s.logs.load(cfg.logging)
+	if err := s.loadPeers(cfg.peers); err != nil {
+		log.Printf("peers: %v (no clients can connect until it exists)", err)
+	}
+	log.Printf("wavex-gateway listening on %s (%d workers), %s on %s, DNS %v, public key %s", cfg.listen, cfg.workers, cfg.addr, cfg.ifname, cfg.dns, s.pub)
+	log.Printf("logging: %s", s.logs.describe())
+
+	go s.housekeeping()
+	go s.serveControl()
+	for i := 0; i < runtime.NumCPU(); i++ {
+		go s.handshakeWorker()
+	}
+	for _, q := range tuns {
+		go s.fromTun(q)
+	}
+	for i := 1; i < len(conns); i++ { // every socket, on every port, shares the TUN queues
+		go func(c *net.UDPConn, q *os.File) { log.Fatal(s.fromNet(c, q)) }(conns[i], tuns[i%len(tuns)])
+	}
+	return s.fromNet(conns[0], tuns[0])
+}
+
+// listenAll opens n UDP sockets on the same port (SO_REUSEPORT) with large buffers.
+func listenAll(listen string, n int) ([]*net.UDPConn, error) {
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var serr error
+		err := c.Control(func(fd uintptr) {
+			serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+			// as root, past net.core.rmem_max; harmless when it fails (SetReadBuffer below still applies)
+			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, socketBuffer)
+			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, socketBuffer)
+		})
+		if err != nil {
+			return err
+		}
+		return serr
+	}}
+	conns := make([]*net.UDPConn, 0, n)
+	for i := 0; i < n; i++ {
+		pc, err := lc.ListenPacket(context.Background(), "udp", listen)
+		if err != nil {
+			return nil, err
+		}
+		c := pc.(*net.UDPConn)
+		_ = c.SetReadBuffer(socketBuffer)
+		_ = c.SetWriteBuffer(socketBuffer)
+		conns = append(conns, c)
+	}
+	return conns, nil
+}
+
+// loadPeers (re)reads the authorized client list; peers that were removed lose their sessions at once.
+func (s *server) loadPeers(path string) error {
+	s.peersLoad.Lock() // the 10 s poll and a reload from the control socket can arrive together
+	defer s.peersLoad.Unlock()
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !st.ModTime().After(s.peersMod) {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var doc struct {
+		Peers []struct {
+			Name      string `json:"name"`
+			PublicKey string `json:"public_key"`
+			IP        string `json:"ip"`
+		} `json:"peers"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	allowed, names := map[[32]byte]netip.Addr{}, map[[32]byte]string{}
+	for _, p := range doc.Peers {
+		k, err := core.DecodeKey(p.PublicKey)
+		ip, perr := netip.ParseAddr(p.IP)
+		if err != nil || perr != nil || !ip.Is4() {
+			log.Printf("peers: skipping invalid entry %q / %q", p.PublicKey, p.IP)
+			continue
+		}
+		allowed[k], names[k] = ip, p.Name
+	}
+	s.mu.Lock()
+	s.allowed, s.names, s.peersMod = allowed, names, st.ModTime()
+	dropped := 0
+	for k, p := range s.byKey {
+		if ip, ok := allowed[k]; !ok || ip != p.ip {
+			s.dropLocked(k, p)
+			dropped++
+		}
+	}
+	s.mu.Unlock()
+	s.logs.server("peers: %d authorized, %d disconnected", len(allowed), dropped)
+	return nil
+}
+
+// dropLocked forgets a peer: its sessions, its tunnel IP and its real address. O(1): a peer is reachable only
+// through its own three session indexes, so there's no scan over every index on the node. Call with s.mu held.
+func (s *server) dropLocked(k [32]byte, p *peer) {
+	delete(s.byKey, k)
+	s.byIP.CompareAndDelete(p.ip, p)
+	p.mu.Lock()
+	for _, c := range []*core.Session{p.current, p.previous, p.next} {
+		if c != nil {
+			s.byIndex.CompareAndDelete(c.Local, p)
+		}
+	}
+	p.endpoint = nil // the device's real address is gone with the session
+	p.mu.Unlock()
+}
+
+// underLoad: more handshakes this second than we hand out without a cookie.
+func (s *server) underLoad(now time.Time) bool {
+	sec := now.Unix()
+	if s.hsSecond.Swap(sec) != sec {
+		s.hsCount.Store(0)
+	}
+	return s.hsCount.Add(1) > loadThreshold
+}
+
+func (s *server) fromNet(conn *net.UDPConn, dev *os.File) error {
+	// recvmmsg: up to batchSize datagrams per system call instead of one (the socket is dual-stack, hence ipv6).
+	pc := ipv6.NewPacketConn(conn)
+	msgs := make([]ipv6.Message, batchSize)
+	for i := range msgs {
+		msgs[i].Buffers = [][]byte{make([]byte, core.MaxPacket)}
+	}
+	for {
+		n, err := pc.ReadBatch(msgs, 0)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		for i := range msgs[:n] {
+			if from, ok := msgs[i].Addr.(*net.UDPAddr); ok {
+				s.packet(conn, dev, msgs[i].Buffers[0][:msgs[i].N], from, now)
+			}
+		}
+	}
+}
+
+func (s *server) packet(conn *net.UDPConn, dev *os.File, pkt []byte, from *net.UDPAddr, now time.Time) {
+	switch core.PacketType(pkt) {
+	case core.TypeInit:
+		// Cheap checks here (mac1, cookie, rate limit); the expensive part goes to the handshake workers.
+		src := append(from.IP.To16(), byte(from.Port>>8), byte(from.Port))
+		busy := s.underLoad(now)
+		reply, ok := s.resp.Admit(pkt, src, busy, now)
+		if reply != nil {
+			s.cookies.Add(1)
+			_, _ = conn.WriteToUDP(reply, from) // a 64-byte cookie: no public-key work, no amplification
+		}
+		if !ok {
+			return
+		}
+		// Per-address limit only while busy, and only after the cookie proved the address is real: thousands of
+		// users can share one address (carrier-grade NAT on mobile networks) and must all get in.
+		if busy && !s.allow(from.IP.String(), now) {
+			s.hsRejected.Add(1)
+			s.logs.handshake("rejected from %s: rate limited", from)
+			return
+		}
+		select {
+		case s.hsQueue <- handshakeJob{conn: conn, pkt: append([]byte(nil), pkt...), from: from, at: now}:
+		default:
+			s.hsDropped.Add(1) // workers saturated: the device retries in a few seconds, as on any lost packet
+		}
+	case core.TypeData:
+		s.data(conn, dev, pkt, from, now)
+	}
+}
+
+func (s *server) data(conn *net.UDPConn, dev *os.File, pkt []byte, from *net.UDPAddr, now time.Time) {
+	idx, _ := core.ReceiverIndex(pkt)
+	v, ok := s.byIndex.Load(idx)
+	if !ok {
+		return
+	}
+	p := v.(*peer)
+	p.mu.Lock()
+	var sess *core.Session
+	for _, c := range []*core.Session{p.current, p.next, p.previous} {
+		if c != nil && c.Local == idx {
+			sess = c
+			break
+		}
+	}
+	p.mu.Unlock()
+	if sess == nil {
+		return
+	}
+	plain, err := sess.OpenInPlace(pkt, now)
+	if err != nil {
+		return
+	}
+	p.mu.Lock()
+	if sess == p.next { // the client has the new keys: switch to them (key confirmation)
+		if old := p.previous; old != nil {
+			s.byIndex.CompareAndDelete(old.Local, p)
+		}
+		p.previous, p.current, p.next = p.current, p.next, nil
+	}
+	p.endpoint, p.conn = from, conn // roaming: answer where the client is now
+	p.mu.Unlock()
+	p.rx.Add(uint64(len(pkt)))
+	s.rxBytes.Add(uint64(len(pkt)))
+	s.rxPkts.Add(1)
+	if len(plain) == 0 {
+		// Answer a keepalive: the device can then tell a quiet tunnel from a dead one, and reconnects within
+		// seconds after this node restarts instead of waiting for its next rekey.
+		if ka, err := sess.Seal(nil, now); err == nil {
+			_, _ = conn.WriteToUDP(ka, from)
+		}
+		return
+	}
+	if src, ok := ipv4Source(plain); !ok || src != p.ip {
+		return // a client may only send as its own tunnel address
+	}
+	if dst, ok := ipv4Dest(plain); ok && s.pool.Contains(dst) && dst != s.self {
+		return // devices may not reach each other (the node firewall blocks this too)
+	}
+	_, _ = dev.Write(plain)
+}
+
+func (s *server) handshakeWorker() {
+	for j := range s.hsQueue {
+		s.handshake(j)
+	}
+}
+
+func (s *server) handshake(j handshakeJob) {
+	started := time.Now()
+	idx := s.newIndex()
+	res, err := s.resp.Respond(j.pkt, idx, j.at)
+	if err != nil {
+		s.hsRejected.Add(1)
+		s.logs.handshake("rejected from %s: %v", j.from, err)
+		return
+	}
+	s.mu.Lock()
+	p := s.byKey[res.Client]
+	if p == nil {
+		p = &peer{key: res.Client, ip: res.TunnelIP, since: j.at}
+		s.byKey[res.Client] = p
+		s.byIP.Store(res.TunnelIP, p)
+	}
+	s.mu.Unlock()
+	p.mu.Lock()
+	if p.next != nil { // a newer handshake replaces one that was never confirmed
+		s.byIndex.CompareAndDelete(p.next.Local, p)
+	}
+	p.next = res.Session
+	if p.current == nil {
+		p.endpoint, p.conn = j.from, j.conn
+	}
+	p.mu.Unlock()
+	s.byIndex.Store(idx, p) // only now can data for the new keys find it
+	p.lastHandshake.Store(j.at.Unix())
+	s.hsOK.Add(1)
+	_, _ = j.conn.WriteToUDP(res.Response, j.from)
+	s.logs.handshake("ok %s ip=%s from=%s took=%s", shortKey(res.Client), res.TunnelIP, j.from, time.Since(started).Round(10*time.Microsecond))
+}
+
+func (s *server) newIndex() uint32 {
+	var b [4]byte
+	for {
+		_, _ = rand.Read(b[:])
+		idx := binary.LittleEndian.Uint32(b[:])
+		if _, taken := s.byIndex.Load(idx); idx != 0 && !taken {
+			return idx
+		}
+	}
+}
+
+func (s *server) fromTun(dev *os.File) {
+	buf := make([]byte, core.MaxPacket)
+	out := make([]byte, 0, core.MaxPacket+64)
+	for {
+		n, err := dev.Read(buf)
+		if err != nil {
+			log.Fatalf("tun: %v", err)
+		}
+		dst, ok := ipv4Dest(buf[:n])
+		if !ok {
+			continue
+		}
+		v, ok := s.byIP.Load(dst)
+		if !ok {
+			continue
+		}
+		p := v.(*peer)
+		p.mu.Lock()
+		sess, ep, conn := p.current, p.endpoint, p.conn
+		p.mu.Unlock()
+		if sess == nil || ep == nil || conn == nil {
+			continue // not confirmed yet: the client's keepalive after the handshake confirms it
+		}
+		pkt, err := sess.AppendSeal(out[:0], buf[:n], time.Now())
+		if err != nil {
+			continue
+		}
+		if _, err := conn.WriteToUDP(pkt, ep); err == nil {
+			p.tx.Add(uint64(len(pkt)))
+			s.txBytes.Add(uint64(len(pkt)))
+			s.txPkts.Add(1)
+		}
+	}
+}
+
+// housekeeping: reload peers and log switches, expire dead sessions, publish live counts for monitoring.
+func (s *server) housekeeping() {
+	_ = os.MkdirAll(dirOf(s.cfg.stats), 0o755)
+	for range time.Tick(10 * time.Second) {
+		if err := s.loadPeers(s.cfg.peers); err != nil && !os.IsNotExist(err) {
+			log.Printf("peers: %v", err)
+		}
+		s.logs.load(s.cfg.logging)
+		now := time.Now()
+		live, expired := 0, 0
+		s.mu.Lock()
+		for k, p := range s.byKey {
+			p.mu.Lock()
+			cur, next := p.current, p.next
+			p.mu.Unlock()
+			alive := (cur != nil && !cur.Expired(now)) || (next != nil && !next.Expired(now))
+			if !alive {
+				s.dropLocked(k, p)
+				expired++
+				continue
+			}
+			if cur != nil && now.Sub(cur.LastReceive()) < 3*time.Minute {
+				live++
+			}
+		}
+		for ip, b := range s.limiter {
+			if now.Sub(b.at) > time.Minute {
+				delete(s.limiter, ip)
+			}
+		}
+		s.mu.Unlock()
+		if expired > 0 {
+			s.logs.server("sessions: %d ended, %d live", expired, live)
+		}
+		b, _ := json.Marshal(map[string]any{"sessions": live, "at": now.Unix(), "rx_bytes": s.rxBytes.Load(), "tx_bytes": s.txBytes.Load()})
+		_ = os.WriteFile(s.cfg.stats, b, 0o644)
+	}
+}
+
+// A token bucket per source address, used only while the node is busy (after cookies): perAddrBurst handshakes,
+// refilling perAddrRate per second. Generous, because one address can be a whole mobile network's NAT; the
+// handshake queue still bounds the total. The table is capped, so many addresses can't grow it without bound.
+type bucket struct {
+	tokens float64
+	at     time.Time
+}
+
+func (s *server) allow(ip string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.limiter[ip]
+	if b == nil {
+		if len(s.limiter) >= maxLimiterKeys {
+			return false
+		}
+		b = &bucket{tokens: perAddrBurst, at: now}
+		s.limiter[ip] = b
+	}
+	b.tokens = min(perAddrBurst, b.tokens+now.Sub(b.at).Seconds()*perAddrRate)
+	b.at = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+func ipv4Source(p []byte) (netip.Addr, bool) {
+	if len(p) < 20 || p[0]>>4 != 4 {
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte(p[12:16])), true
+}
+
+func ipv4Dest(p []byte) (netip.Addr, bool) {
+	if len(p) < 20 || p[0]>>4 != 4 {
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte(p[16:20])), true
+}
+
+func dirOf(path string) string {
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' {
+			return path[:i]
+		}
+	}
+	return "."
+}
+
+// shortKey: enough of a device key to recognise it in logs and tables.
+func shortKey(k [32]byte) string { return core.EncodeKey(k[:])[:10] + "…" }
+
+// parseDNS reads the -dns list: IPv4 addresses only, at most core.MaxDNS.
+func parseDNS(list string) ([]netip.Addr, error) {
+	var out []netip.Addr
+	for _, f := range strings.Split(list, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		a, err := netip.ParseAddr(f)
+		if err != nil || !a.Is4() {
+			return nil, fmt.Errorf("-dns: %q is not an IPv4 address", f)
+		}
+		out = append(out, a)
+	}
+	if len(out) > core.MaxDNS {
+		return nil, fmt.Errorf("-dns: at most %d servers", core.MaxDNS)
+	}
+	return out, nil
+}

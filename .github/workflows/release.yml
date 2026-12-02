@@ -1,0 +1,48 @@
+# Push a tag like v1.0.0: tests run, then the Linux binaries, an SBOM and signed checksums are published as a
+# release, which install.sh downloads. Builds are reproducible (-trimpath, no build ID, no cgo, Go from go.mod).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the release
+  id-token: write # keyless Sigstore signing with this workflow's identity
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./... && go test ./...
+      - name: Build
+        run: |
+          mkdir dist
+          for arch in amd64 arm64; do
+            for pair in wavex-gateway:gateway wavex:cli; do   # binary:folder
+              bin=${pair%%:*} dir=${pair#*:}
+              CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
+                -ldflags "-s -w -buildid= -X main.version=${GITHUB_REF_NAME}" -o "dist/$bin-linux-$arch" "./$dir"
+            done
+          done
+          cp install.sh dist/
+      - name: SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/wavex.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - run: cd dist && sha256sum * > SHA256SUMS
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the checksums
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "WAVEX $GITHUB_REF_NAME" --generate-notes

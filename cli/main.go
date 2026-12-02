@@ -1,0 +1,390 @@
+//go:build linux
+
+// wavex — a Linux command-line WAVEX client, for testing nodes and for servers/routers.
+// Apps embed the same engine (WAVEX Core, package core) through each platform's tunnel API.
+//
+//	wavex genkey -key ~/.wavex.key          # prints the public key to register as a device
+//	wavex up -config phone.wavex [-route-all]                       # the file `wavex-gateway add phone` wrote
+//	wavex up -key … -server host:51900 -server-key BASE64 [-tun wavex0] [-route-all]
+package main
+
+import (
+	"cmp"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/net/ipv4"
+
+	"github.com/wavexvpn/wavex/core"
+	"github.com/wavexvpn/wavex/core/tun"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: wavex up -config NAME.wavex [-route-all] | up -key FILE -server HOST:PORT -server-key KEY | genkey -key FILE | version")
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "version", "-v", "--version":
+		fmt.Println("wavex", version)
+	case "genkey":
+		fs := flag.NewFlagSet("genkey", flag.ExitOnError)
+		key := fs.String("key", "wavex.key", "private key file")
+		_ = fs.Parse(os.Args[2:])
+		kp, err := core.WriteKeyFile(*key)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(core.EncodeKey(kp.Public))
+	case "up":
+		fs := flag.NewFlagSet("up", flag.ExitOnError)
+		cfg := fs.String("config", "", "device file from `wavex-gateway add` (key, server and server key in one)")
+		key := fs.String("key", "wavex.key", "private key file")
+		srv := fs.String("server", "", "node address host:port")
+		srvKey := fs.String("server-key", "", "node public key (base64)")
+		ifname := fs.String("tun", "wavex0", "TUN interface")
+		all := fs.Bool("route-all", false, "send all IPv4 traffic through the tunnel")
+		_ = fs.Parse(os.Args[2:])
+		kp, server, serverKey, err := settings(*cfg, *key, *srv, *srvKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := up(kp, server, serverKey, *ifname, *all); err != nil {
+			log.Fatal(err)
+		}
+	default:
+		os.Exit(2)
+	}
+}
+
+type client struct {
+	kp       core.KeyPair
+	srvPub   [32]byte
+	conn     *net.UDPConn
+	mu       sync.Mutex
+	sess     *core.Session
+	pending  *core.ClientHandshake
+	cookie   []byte // from the server while it's under load (mac2), valid for CookieLifetime
+	cookieAt time.Time
+	dns      []netip.Addr // resolvers the node pushed in the handshake
+
+	// unanswered: when we first sent something the node hasn't answered yet (unix ns; 0 = all answered).
+	// The node answers even keepalives, so silence past deadTimeout means the session is gone (say, the node
+	// restarted) and we reconnect at once instead of at the next rekey.
+	unanswered atomic.Int64
+}
+
+const deadTimeout = 10 * time.Second
+
+// send writes a data packet to the node and starts the "no answer yet" clock if it isn't running.
+func (c *client) send(pkt []byte) {
+	if _, err := c.conn.Write(pkt); err == nil {
+		c.unanswered.CompareAndSwap(0, time.Now().UnixNano())
+	}
+}
+
+var version = "dev" // set at release: -ldflags "-X main.version=v1.0.0"
+
+// settings: a device file from `wavex-gateway add`, or a key file plus -server and -server-key. Flags given on the
+// command line win over the file; a file without a private key (the device made its own) uses -key.
+func settings(cfgPath, keyPath, server, serverKey string) (core.KeyPair, string, string, error) {
+	var f struct {
+		PrivateKey string `json:"private_key"`
+		Server     string `json:"server"`
+		ServerKey  string `json:"server_key"`
+	}
+	if cfgPath != "" {
+		b, err := os.ReadFile(cfgPath)
+		if err != nil {
+			return core.KeyPair{}, "", "", err
+		}
+		if err := json.Unmarshal(b, &f); err != nil {
+			return core.KeyPair{}, "", "", fmt.Errorf("%s: %w", cfgPath, err)
+		}
+		server, serverKey = cmp.Or(server, f.Server), cmp.Or(serverKey, f.ServerKey)
+	}
+	if server == "" || serverKey == "" {
+		return core.KeyPair{}, "", "", errors.New("which server? use -config NAME.wavex, or -server and -server-key")
+	}
+	if f.PrivateKey != "" {
+		priv, err := core.DecodeKey(f.PrivateKey)
+		if err != nil {
+			return core.KeyPair{}, "", "", err
+		}
+		kp, err := core.KeyPairFromPrivate(priv)
+		return kp, server, serverKey, err
+	}
+	kp, err := core.LoadKeyFile(keyPath)
+	if err != nil {
+		return kp, "", "", fmt.Errorf("key: %w (create it with: wavex genkey)", err)
+	}
+	return kp, server, serverKey, nil
+}
+
+func up(kp core.KeyPair, server, serverKey, ifname string, routeAll bool) error {
+	pub, err := core.DecodeKey(serverKey)
+	if err != nil {
+		return err
+	}
+	ra, err := net.ResolveUDPAddr("udp", server)
+	if err != nil {
+		return err
+	}
+	conn, err := net.DialUDP("udp", nil, ra)
+	if err != nil {
+		return err
+	}
+	c := &client{kp: kp, srvPub: pub, conn: conn}
+
+	ip, err := c.connect()
+	if err != nil {
+		return err
+	}
+	dev, err := tun.Open(ifname)
+	if err != nil {
+		return err
+	}
+	if err := tun.Configure(ifname, ip.String()+"/32", core.TunnelMTU); err != nil {
+		return err
+	}
+	_ = exec.Command("ip", "route", "replace", "10.69.0.0/16", "dev", ifname).Run()
+	if routeAll {
+		// Keep the path to the node outside the tunnel, then send everything else in.
+		gw, _ := exec.Command("sh", "-c", "ip route show default | awk '{print $3; exit}'").Output()
+		if len(gw) > 0 {
+			_ = exec.Command("ip", "route", "replace", ra.IP.String()+"/32", "via", string(trim(gw))).Run()
+		}
+		_ = exec.Command("ip", "route", "replace", "0.0.0.0/1", "dev", ifname).Run()
+		_ = exec.Command("ip", "route", "replace", "128.0.0.0/1", "dev", ifname).Run()
+		useDNS(ifname, c.dns)
+	}
+	log.Printf("connected to %s as %s, DNS %v", server, ip, c.dns)
+
+	go c.maintain()
+	go func() {
+		buf := make([]byte, core.MaxPacket)
+		out := make([]byte, 0, core.MaxPacket+64)
+		for {
+			n, err := dev.Read(buf)
+			if err != nil {
+				log.Fatalf("tun: %v", err)
+			}
+			c.mu.Lock()
+			s := c.sess
+			c.mu.Unlock()
+			if s == nil {
+				continue
+			}
+			if pkt, err := s.AppendSeal(out[:0], buf[:n], time.Now()); err == nil {
+				c.send(pkt)
+			}
+		}
+	}()
+	// recvmmsg: up to 64 datagrams per system call (downloads are the busy direction for a client)
+	pc := ipv4.NewPacketConn(c.conn)
+	msgs := make([]ipv4.Message, 64)
+	for i := range msgs {
+		msgs[i].Buffers = [][]byte{make([]byte, core.MaxPacket)}
+	}
+	for {
+		n, err := pc.ReadBatch(msgs, 0)
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			// the node is restarting (its port answered "unreachable"): keep waiting; the dead-session check
+			// reconnects once it's back
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for i := range msgs[:n] {
+			c.packet(dev, msgs[i].Buffers[0][:msgs[i].N])
+		}
+	}
+}
+
+func (c *client) packet(dev *os.File, pkt []byte) {
+	switch core.PacketType(pkt) {
+	case core.TypeResponse:
+		c.finish(pkt)
+	case core.TypeCookie:
+		c.takeCookie(pkt)
+	case core.TypeData:
+		c.mu.Lock()
+		s := c.sess
+		c.mu.Unlock()
+		if s == nil {
+			return
+		}
+		if plain, err := s.OpenInPlace(pkt, time.Now()); err == nil {
+			c.unanswered.Store(0)
+			if len(plain) > 0 {
+				_, _ = dev.Write(plain)
+			}
+		}
+	}
+}
+
+// connect does the first handshake synchronously (retrying) and returns the tunnel address.
+func (c *client) connect() (ip interface{ String() string }, err error) {
+	buf := make([]byte, core.MaxPacket)
+	for attempt := 1; attempt <= 6; attempt++ {
+		init, hs, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), time.Now(), c.freshCookie())
+		if err != nil {
+			return nil, err
+		}
+		_, _ = c.conn.Write(init)
+		_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, err := c.conn.Read(buf)
+		_ = c.conn.SetReadDeadline(time.Time{})
+		if err != nil {
+			log.Printf("handshake attempt %d: %v", attempt, err)
+			continue
+		}
+		if core.PacketType(buf[:n]) == core.TypeCookie { // the node is busy: prove our address and retry at once
+			if cookie, err := hs.ReadCookie(buf[:n]); err == nil {
+				c.mu.Lock()
+				c.cookie, c.cookieAt = cookie, time.Now()
+				c.mu.Unlock()
+			}
+			continue
+		}
+		sess, addr, err := hs.Finish(buf[:n], time.Now())
+		if err != nil {
+			return nil, fmt.Errorf("handshake: %w", err)
+		}
+		c.dns = hs.DNS
+		c.mu.Lock()
+		c.sess = sess
+		c.mu.Unlock()
+		c.confirm(sess)
+		return addr, nil
+	}
+	return nil, fmt.Errorf("no answer from the node (is this device authorized?)")
+}
+
+func (c *client) finish(pkt []byte) {
+	c.mu.Lock()
+	hs := c.pending
+	c.mu.Unlock()
+	if hs == nil {
+		return
+	}
+	sess, _, err := hs.Finish(pkt, time.Now())
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	c.sess, c.pending = sess, nil
+	c.mu.Unlock()
+	c.confirm(sess)
+}
+
+// confirm sends a keepalive under new keys at once: the server switches to them only after it hears one.
+func (c *client) confirm(s *core.Session) {
+	c.unanswered.Store(0) // a fresh session: its clock starts with this keepalive
+	if out, err := s.Seal(nil, time.Now()); err == nil {
+		c.send(out)
+	}
+}
+
+// takeCookie stores a cookie reply to the pending handshake and retries with it straight away.
+func (c *client) takeCookie(pkt []byte) {
+	c.mu.Lock()
+	hs := c.pending
+	c.mu.Unlock()
+	if hs == nil {
+		return
+	}
+	cookie, err := hs.ReadCookie(pkt)
+	if err != nil {
+		return
+	}
+	init, next, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), time.Now(), cookie)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	c.cookie, c.cookieAt, c.pending = cookie, time.Now(), next
+	c.mu.Unlock()
+	_, _ = c.conn.Write(init)
+}
+
+func (c *client) freshCookie() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cookie != nil && time.Since(c.cookieAt) < core.CookieLifetime {
+		return c.cookie
+	}
+	return nil
+}
+
+// maintain rekeys before RekeyAfter and sends keepalives so NAT mappings stay open.
+func (c *client) maintain() {
+	for range time.Tick(5 * time.Second) {
+		now := time.Now()
+		c.mu.Lock()
+		s := c.sess
+		c.mu.Unlock()
+		first := c.unanswered.Load()
+		dead := s != nil && first != 0 && now.Sub(time.Unix(0, first)) > deadTimeout
+		if dead {
+			log.Printf("no answer from the node for %s: reconnecting", deadTimeout)
+		}
+		if s == nil || s.NeedsRekey(now) || dead {
+			init, hs, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), now, c.freshCookie())
+			if err == nil {
+				c.mu.Lock()
+				c.pending = hs
+				c.mu.Unlock()
+				_, _ = c.conn.Write(init)
+			}
+			continue
+		}
+		if out, err := s.Seal(nil, now); err == nil && now.Sub(s.Created)%core.KeepaliveEvery < 5*time.Second {
+			c.send(out)
+		}
+	}
+}
+
+func index() uint32 {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return binary.LittleEndian.Uint32(b[:]) | 1
+}
+
+func trim(b []byte) []byte {
+	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == ' ') {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
+// useDNS points the system's DNS at the node's resolvers on the tunnel link (systemd-resolved), so lookups go
+// through the tunnel instead of leaking to the local network's resolver.
+func useDNS(ifname string, dns []netip.Addr) {
+	if len(dns) == 0 {
+		return
+	}
+	args := []string{"dns", ifname}
+	for _, d := range dns {
+		args = append(args, d.String())
+	}
+	if exec.Command("resolvectl", args...).Run() == nil && exec.Command("resolvectl", "domain", ifname, "~.").Run() == nil {
+		return
+	}
+	log.Printf("DNS: set %v as the resolver yourself (no systemd-resolved here), or lookups bypass the tunnel", dns)
+}
