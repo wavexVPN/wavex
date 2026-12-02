@@ -7,6 +7,8 @@ package main
 // connects with: `wavex up -config NAME.wavex`.
 
 import (
+	"cmp"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -39,7 +41,8 @@ const (
 )
 
 type setupInfo struct {
-	Endpoint string `json:"endpoint"` // host:port devices connect to
+	Endpoint   string `json:"endpoint"`              // host:port devices connect to
+	IPv6Prefix string `json:"ipv6_prefix,omitempty"` // the tunnel's IPv6 /64, kept across setups so devices keep their addresses
 }
 
 // deviceFile is what `add` writes and `wavex up -config` reads.
@@ -64,15 +67,19 @@ func setupCmd(args []string) {
 	fs := flag.NewFlagSet("setup", flag.ExitOnError)
 	endpoint := fs.String("endpoint", "", "public address devices connect to, host or host:port (default: this server's public IP)")
 	port := fs.Int("port", 51900, "UDP port")
-	dns := fs.String("dns", "1.1.1.1,9.9.9.9", "DNS servers sent to devices (IPv4, comma-separated)")
-	allowLAN := fs.Bool("allow-lan", false, "let devices reach private networks behind this server (10/8, 172.16/12, 192.168/16, 100.64/10)")
+	dns := fs.String("dns", "1.1.1.1,9.9.9.9", "DNS servers sent to devices (comma-separated, up to 4)")
+	allowLAN := fs.Bool("allow-lan", false, "let devices reach private networks behind this server (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7)")
+	ipv6 := fs.String("ipv6", "auto", "IPv6 inside the tunnel: auto (when this server has IPv6 internet; kept once on), on or off")
 	_ = fs.Parse(args)
-	if err := setup(*endpoint, *port, *dns, *allowLAN); err != nil {
+	if *ipv6 != "auto" && *ipv6 != "on" && *ipv6 != "off" {
+		fail(fmt.Errorf("-ipv6: auto, on or off, not %q", *ipv6))
+	}
+	if err := setup(*endpoint, *port, *dns, *allowLAN, *ipv6); err != nil {
 		fail(err)
 	}
 }
 
-func setup(endpoint string, port int, dns string, allowLAN bool) error {
+func setup(endpoint string, port int, dns string, allowLAN bool, ipv6 string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("setup must run as root (sudo wavex-gateway setup)")
 	}
@@ -108,22 +115,45 @@ func setup(endpoint string, port int, dns string, allowLAN bool) error {
 	if _, _, err := net.SplitHostPort(endpoint); err != nil {
 		endpoint = net.JoinHostPort(endpoint, fmt.Sprint(port))
 	}
-	b, _ := json.MarshalIndent(setupInfo{Endpoint: endpoint}, "", "  ")
+	var before setupInfo
+	_ = readJSON(setupFile, &before)
+	info := setupInfo{Endpoint: endpoint}
+	iface6, has6 := defaultRoute6()
+	// auto: on when this server has IPv6, and kept once set up, so running setup again never changes devices' addresses
+	if want := ipv6 == "on" || (ipv6 == "auto" && (has6 || before.IPv6Prefix != "")); want {
+		if _, err := exec.LookPath("ip6tables"); err != nil {
+			if ipv6 == "on" {
+				return errors.New("-ipv6 on needs ip6tables (Debian/Ubuntu: apt install iptables)")
+			}
+		} else {
+			info.IPv6Prefix = cmp.Or(before.IPv6Prefix, randomULA())
+		}
+	}
+	b, _ := json.MarshalIndent(info, "", "  ")
 	if err := writeFileAtomic(setupFile, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
 
-	if err := os.WriteFile("/etc/sysctl.d/90-wavex.conf", []byte("net.ipv4.ip_forward=1\n"), 0o644); err != nil {
+	sysctl := "net.ipv4.ip_forward=1\n"
+	if info.IPv6Prefix != "" {
+		sysctl += "net.ipv6.conf.all.forwarding=1\n"
+	}
+	if err := os.WriteFile("/etc/sysctl.d/90-wavex.conf", []byte(sysctl), 0o644); err != nil {
 		return err
 	}
 	// now, without the sysctl command (minimal Debian has none); the file above applies it at every boot
 	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644); err != nil {
 		return fmt.Errorf("enable IP forwarding: %w", err)
 	}
-	if err := os.WriteFile(natUnit, []byte(natUnitContent(defaultInterface(), allowLAN)), 0o644); err != nil {
+	if info.IPv6Prefix != "" {
+		if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n"), 0o644); err != nil {
+			return fmt.Errorf("enable IPv6 forwarding: %w", err)
+		}
+	}
+	if err := os.WriteFile(natUnit, []byte(natUnitContent(defaultInterface(), allowLAN, info.IPv6Prefix, cmp.Or(iface6, defaultInterface()))), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(gatewayUnit, []byte(gatewayUnitContent(bin, port, dns)), 0o644); err != nil {
+	if err := os.WriteFile(gatewayUnit, []byte(gatewayUnitContent(bin, port, dns, info.IPv6Prefix)), 0o644); err != nil {
 		return err
 	}
 	if out, err := exec.Command("ufw", "status").Output(); err == nil && strings.Contains(string(out), "Status: active") {
@@ -149,23 +179,28 @@ func setup(endpoint string, port int, dns string, allowLAN bool) error {
 
   endpoint   %s (UDP; open it in your cloud firewall too)
   node key   %s
+  IPv6       %s
 
   Add a device:      sudo wavex-gateway add phone
   Then on it:        sudo wavex up -config phone.wavex -route-all
   Check the server:  sudo wavex-gateway status
 
-`, endpoint, core.EncodeKey(kp.Public))
+`, endpoint, core.EncodeKey(kp.Public), cmp.Or(info.IPv6Prefix, "off (this server has no IPv6 route; devices on -route-all block IPv6)"))
 	return nil
 }
 
-func gatewayUnitContent(bin string, port int, dns string) string {
+func gatewayUnitContent(bin string, port int, dns, prefix6 string) string {
+	addr6 := ""
+	if prefix6 != "" {
+		addr6 = " -addr6 " + prefix6
+	}
 	return `[Unit]
 Description=WAVEX gateway
 After=network-online.target wavex-nat.service
 Wants=network-online.target
 
 [Service]
-ExecStart=` + bin + ` run -key ` + serverKey + ` -peers ` + peersFile + ` -listen :` + fmt.Sprint(port) + ` -dns ` + dns + `
+ExecStart=` + bin + ` run -key ` + serverKey + ` -peers ` + peersFile + ` -listen :` + fmt.Sprint(port) + ` -dns ` + dns + addr6 + `
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
@@ -194,29 +229,42 @@ WantedBy=multi-user.target
 // Devices never reach link-local addresses (169.254.0.0/16: the cloud metadata service, which can hand out the
 // server's credentials) and, unless allowLAN, not the private networks behind the server either: a device gets the
 // internet, not the operator's LAN. The DROPs are inserted last, so they sit above the ACCEPT.
-func natUnitContent(iface string, allowLAN bool) string {
-	rules := []string{
-		"-t nat %s POSTROUTING -s " + tunnelNet + " -o " + iface + " -j MASQUERADE",
-		"%s FORWARD -s " + tunnelNet + " -j ACCEPT",
-		"%s FORWARD -d " + tunnelNet + " -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-		"-t mangle %s FORWARD -s " + tunnelNet + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
-		"-t mangle %s FORWARD -d " + tunnelNet + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+func natUnitContent(iface string, allowLAN bool, prefix6, iface6 string) string {
+	// family: the same rules for IPv4 and, when the tunnel has an IPv6 prefix, for IPv6.
+	family := func(cmd, net, out string, blocked []string) (rules [][2]string) {
+		for _, r := range []string{
+			"-t nat %s POSTROUTING -s " + net + " -o " + out + " -j MASQUERADE",
+			"%s FORWARD -s " + net + " -j ACCEPT",
+			"%s FORWARD -d " + net + " -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+			"-t mangle %s FORWARD -s " + net + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+			"-t mangle %s FORWARD -d " + net + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+		} {
+			rules = append(rules, [2]string{cmd, r})
+		}
+		for _, n := range blocked {
+			rules = append(rules, [2]string{cmd, "%s FORWARD -s " + net + " -d " + n + " -j DROP"})
+		}
+		return rules
 	}
-	blocked := []string{"169.254.0.0/16"}
+	blocked4 := []string{"169.254.0.0/16"}
+	blocked6 := []string{"fd00:ec2::254/128"} // the AWS metadata service over IPv6
 	if !allowLAN {
-		blocked = append(blocked, "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+		blocked4 = append(blocked4, "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+		blocked6 = append(blocked6, "fc00::/7", "fe80::/10")
 	}
-	for _, n := range blocked {
-		rules = append(rules, "%s FORWARD -s "+tunnelNet+" -d "+n+" -j DROP")
+	rules := family("iptables", tunnelNet, iface, blocked4)
+	if prefix6 != "" {
+		rules = append(rules, family("ip6tables", prefix6, iface6, blocked6)...)
 	}
 	var up, down []string
-	for _, r := range rules {
+	for _, cr := range rules {
+		cmd, r := cr[0], cr[1]
 		add := "-I"
 		if strings.HasPrefix(r, "-t nat") || strings.HasPrefix(r, "-t mangle") {
 			add = "-A"
 		}
-		up = append(up, fmt.Sprintf("iptables "+r+" 2>/dev/null || iptables "+r, "-C", add))
-		down = append(down, fmt.Sprintf("iptables "+r+" 2>/dev/null; true", "-D"))
+		up = append(up, fmt.Sprintf(cmd+" "+r+" 2>/dev/null || "+cmd+" "+r, "-C", add))
+		down = append(down, fmt.Sprintf(cmd+" "+r+" 2>/dev/null; true", "-D"))
 	}
 	return "[Unit]\nDescription=WAVEX NAT and forwarding\nAfter=network-online.target\nWants=network-online.target\n\n" +
 		"[Service]\nType=oneshot\nRemainAfterExit=yes\n" +
@@ -454,6 +502,26 @@ func uninstall(purge bool) {
 		_ = os.RemoveAll(etcDir)
 		_ = os.RemoveAll("/var/lib/wavex") // handshake timestamps
 	}
+}
+
+// defaultRoute6 reports whether this server has an IPv6 default route, and through which interface.
+func defaultRoute6() (string, bool) {
+	out, _ := exec.Command("ip", "-6", "-o", "route", "show", "default").Output()
+	f := strings.Fields(string(out))
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == "dev" {
+			return f[i+1], true
+		}
+	}
+	return "", false
+}
+
+// randomULA is a fresh unique local IPv6 /64 (RFC 4193: fd00::/8 with a random 40-bit global ID), so two WAVEX
+// servers never hand out the same IPv6 addresses.
+func randomULA() string {
+	b := make([]byte, 5)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("fd%02x:%02x%02x:%02x%02x::/64", b[0], b[1], b[2], b[3], b[4])
 }
 
 func defaultInterface() string {

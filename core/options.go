@@ -1,6 +1,9 @@
 package core
 
-import "errors"
+import (
+	"errors"
+	"net/netip"
+)
 
 // Options carry what the handshake tells each side, as type ‖ length ‖ value items inside the encrypted Noise
 // payloads. A receiver skips types it doesn't know, so new options (IPv6, client capabilities, …) can be added
@@ -35,4 +38,13 @@ func parseOptions(b []byte, fn func(typ byte, value []byte) error) error {
 		b = b[2+int(b[1]):]
 	}
 	return nil
+}
+
+// TunnelIPv6 is a device's IPv6 tunnel address: the network's /64 prefix with the device's IPv4 tunnel address as
+// its last four bytes (10.69.0.2 in fd12:3456:789a::/64 is fd12:3456:789a::a45:2). One device list serves both.
+func TunnelIPv6(prefix netip.Prefix, v4 netip.Addr) netip.Addr {
+	b := prefix.Masked().Addr().As16()
+	v := v4.As4()
+	copy(b[12:], v[:])
+	return netip.AddrFrom16(b)
 }

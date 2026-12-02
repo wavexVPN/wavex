@@ -66,7 +66,7 @@ func TestNextFreeStopsBeforeBroadcast(t *testing.T) {
 }
 
 func TestNATRulesAreIdempotent(t *testing.T) {
-	u := natUnitContent("eth0", false)
+	u := natUnitContent("eth0", false, "", "")
 	for _, want := range []string{
 		"iptables -t nat -C POSTROUTING -s 10.69.0.0/16 -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING",
 		"iptables -C FORWARD -s 10.69.0.0/16 -j ACCEPT 2>/dev/null || iptables -I FORWARD -s 10.69.0.0/16 -j ACCEPT",
@@ -80,13 +80,29 @@ func TestNATRulesAreIdempotent(t *testing.T) {
 	if strings.Index(u, "-I FORWARD -s 10.69.0.0/16 -d 169.254.0.0/16 -j DROP") < strings.Index(u, "-I FORWARD -s 10.69.0.0/16 -j ACCEPT") {
 		t.Error("metadata DROP would end up below the ACCEPT")
 	}
-	if !strings.Contains(u, "-d 192.168.0.0/16 -j DROP") || strings.Contains(natUnitContent("eth0", true), "192.168.0.0/16") {
+	if !strings.Contains(u, "-d 192.168.0.0/16 -j DROP") || strings.Contains(natUnitContent("eth0", true, "", ""), "192.168.0.0/16") {
 		t.Error("private networks: blocked by default, allowed with -allow-lan")
 	}
-	if !strings.Contains(natUnitContent("eth0", true), "169.254.0.0/16 -j DROP") {
+	if !strings.Contains(natUnitContent("eth0", true, "", ""), "169.254.0.0/16 -j DROP") {
 		t.Error("metadata must stay blocked with -allow-lan")
 	}
-	if strings.Contains(u, "%!") {
+	if strings.Contains(u, "ip6tables") {
+		t.Error("IPv6 rules without an IPv6 prefix")
+	}
+	u6 := natUnitContent("eth0", false, "fd12:3456:789a::/64", "eth1")
+	for _, want := range []string{
+		"ip6tables -t nat -C POSTROUTING -s fd12:3456:789a::/64 -o eth1 -j MASQUERADE",
+		"ip6tables -I FORWARD -s fd12:3456:789a::/64 -d fc00::/7 -j DROP",
+		"ip6tables -I FORWARD -s fd12:3456:789a::/64 -d fd00:ec2::254/128 -j DROP",
+	} {
+		if !strings.Contains(u6, want) {
+			t.Errorf("IPv6 unit misses %q", want)
+		}
+	}
+	if p := randomULA(); !strings.HasPrefix(p, "fd") || !strings.HasSuffix(p, "::/64") || p == randomULA() {
+		t.Errorf("ULA prefix %q", p)
+	}
+	if strings.Contains(u, "%!") || strings.Contains(u6, "%!") {
 		t.Error("formatting error in the unit")
 	}
 }

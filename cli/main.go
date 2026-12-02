@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/signal"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -100,6 +101,7 @@ type client struct {
 	cookie   []byte // from the server while it's under load (mac2), valid for CookieLifetime
 	cookieAt time.Time
 	dns      []netip.Addr // resolvers the node pushed in the handshake
+	ip6      netip.Addr   // our IPv6 tunnel address, if the node offers IPv6
 
 	// srv is the node. conn is not connected to it: each packet leaves from whatever address this machine has now,
 	// so moving between networks (Wi-Fi to mobile data) keeps the tunnel, and the node follows the new address.
@@ -223,9 +225,29 @@ func up(kp core.KeyPair, server, serverKey, ifname string, routeAll bool) error 
 		}
 		_ = exec.Command("ip", "route", "replace", "0.0.0.0/1", "dev", ifname).Run()
 		_ = exec.Command("ip", "route", "replace", "128.0.0.0/1", "dev", ifname).Run()
+	}
+	undoIPv6 := c.routeIPv6(ifname, routeAll)
+	undo := func() {
+		undoIPv6()
+		if routeAll {
+			_ = exec.Command("ip", "route", "del", ra.IP.String()+"/32").Run()
+		}
+	}
+	if routeAll {
 		useDNS(ifname, c.dns)
 	}
-	log.Printf("connected to %s as %s, DNS %v", server, ip, c.dns)
+	go func() { // leave the device's own network as it was: routes outside the tunnel don't vanish with it
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		undo()
+		os.Exit(0)
+	}()
+	if c.ip6.IsValid() {
+		log.Printf("connected to %s as %s and %s, DNS %v", server, ip, c.ip6, c.dns)
+	} else {
+		log.Printf("connected to %s as %s, DNS %v", server, ip, c.dns)
+	}
 
 	go c.maintain()
 	go func() {
@@ -328,7 +350,7 @@ func (c *client) connect() (ip interface{ String() string }, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("handshake: %w", err)
 		}
-		c.dns = hs.DNS
+		c.dns, c.ip6 = hs.DNS, hs.TunnelIP6
 		c.mu.Lock()
 		c.sess = sess
 		c.mu.Unlock()
@@ -464,6 +486,33 @@ func trim(b []byte) []byte {
 		b = b[:len(b)-1]
 	}
 	return b
+}
+
+// routeIPv6 sets up IPv6 on the tunnel. With an IPv6 tunnel address it is routed like IPv4. Without one, and with
+// -route-all, IPv6 is blocked instead: otherwise it would leave outside the tunnel, revealing the device's real
+// address (an IPv6 leak). It returns what undoes the routes that would outlive the tunnel interface.
+func (c *client) routeIPv6(ifname string, routeAll bool) func() {
+	ip6 := func(args ...string) { _ = exec.Command("ip", append([]string{"-6"}, args...)...).Run() }
+	if c.ip6.IsValid() {
+		_ = os.WriteFile("/proc/sys/net/ipv6/conf/"+ifname+"/disable_ipv6", []byte("0"), 0o644)
+		ip6("addr", "replace", c.ip6.String()+"/128", "dev", ifname)
+		ip6("route", "replace", netip.PrefixFrom(c.ip6, 64).Masked().String(), "dev", ifname)
+		if routeAll {
+			ip6("route", "replace", "::/1", "dev", ifname)
+			ip6("route", "replace", "8000::/1", "dev", ifname)
+		}
+		return func() {} // these go with the interface
+	}
+	if !routeAll {
+		return func() {}
+	}
+	ip6("route", "replace", "unreachable", "::/1")
+	ip6("route", "replace", "unreachable", "8000::/1")
+	log.Printf("IPv6: the node offers none, so IPv6 is blocked while connected (no leak around the tunnel)")
+	return func() {
+		ip6("route", "del", "unreachable", "::/1")
+		ip6("route", "del", "unreachable", "8000::/1")
+	}
 }
 
 // useDNS points the system's DNS at the node's resolvers on the tunnel link (systemd-resolved), so lookups go

@@ -160,8 +160,10 @@ type Authorizer interface {
 type Responder struct {
 	Static KeyPair
 	Auth   Authorizer
-	// DNS servers sent to every device in the response (IPv4, at most MaxDNS; more are ignored).
+	// DNS servers sent to every device in the response (IPv4 or IPv6, at most MaxDNS; more are ignored).
 	DNS []netip.Addr
+	// IPv6: the tunnel's IPv6 /64, if the node offers IPv6. Each device gets TunnelIPv6(IPv6, its IPv4 address).
+	IPv6 netip.Prefix
 
 	mu       sync.Mutex // the server reads on several cores
 	last     map[[32]byte][12]byte
@@ -264,7 +266,11 @@ func (r *Responder) Respond(pkt []byte, localIndex uint32, now time.Time) (*Hand
 	binary.LittleEndian.PutUint32(out[8:12], remote)
 	out = append(out, ct...)
 	ip4 := ip.As4()
-	assign := appendOption(make([]byte, 0, 6+18*MaxDNS), OptTunnelIPv4, ip4[:])
+	assign := appendOption(make([]byte, 0, 24+18*MaxDNS), OptTunnelIPv4, ip4[:])
+	if r.IPv6.IsValid() {
+		ip6 := TunnelIPv6(r.IPv6, ip).As16()
+		assign = appendOption(assign, OptTunnelIPv6, ip6[:])
+	}
 	for i, d := range r.DNS {
 		if i == MaxDNS {
 			break

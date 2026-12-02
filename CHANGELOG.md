@@ -24,6 +24,10 @@ First public version of WAVEX.
   - a timestamp more than 3 minutes ahead of the server is refused, so a wrong device clock can't lock the device
     out later;
   - handshake timestamps are kept across server restarts (`/var/lib/wavex`), closing the one replay after a restart.
+- **IPv6 inside the tunnel**: each server gets a random private /64 (kept across setups); devices get the
+  matching IPv6 address, with the same isolation, LAN and metadata protection, and NAT66 to the internet.
+  Without IPv6 on the server, the client blocks IPv6 on `-route-all` so nothing leaks, and restores the
+  network when it disconnects.
 - The client backs off (up to every 2 minutes) when the server stops answering for long, as it does for a device
   that was removed, and says so in its log.
 - Repository laid out by component: `core/`, `gateway/`, `cli/`, `tools/`. The SDK and the apps have their own

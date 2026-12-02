@@ -387,3 +387,20 @@ func TestCiphertextBound(t *testing.T) {
 		t.Fatal("a changed ciphertext completed the handshake")
 	}
 }
+
+func TestIPv6Option(t *testing.T) {
+	server, client, r := setup(t)
+	r.IPv6 = netip.MustParsePrefix("fd12:3456:789a::/64")
+	now := time.Now()
+	init, ch, _ := NewInit(client, server.Public, 7, now)
+	res, err := r.Respond(init, 42, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ch.Finish(res.Response, now); err != nil {
+		t.Fatal(err)
+	}
+	if ch.TunnelIP6 != netip.MustParseAddr("fd12:3456:789a::a45:2") {
+		t.Fatalf("IPv6 tunnel address %v", ch.TunnelIP6)
+	}
+}

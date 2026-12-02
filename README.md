@@ -55,6 +55,11 @@ curl -fsSL https://raw.githubusercontent.com/wavexVPN/wavex/main/install.sh | su
 in your cloud firewall too). Devices get the internet, not your network: they can't reach each other, the private
 networks behind the server (unless `setup -allow-lan`) or the cloud metadata service.
 
+**IPv6** inside the tunnel is on when the server has IPv6 internet (`setup -ipv6 auto`, the default; `on` or
+`off` to choose). Setup picks a random private /64 for the server once and keeps it, and each device's IPv6
+address follows from its IPv4 one (`10.69.0.2` is `…::a45:2`). Without IPv6 on the server, a device on
+`-route-all` blocks IPv6 while connected, so its traffic can't leave around the tunnel.
+
 ```sh
 sudo wavex-gateway add phone          # allow a device; writes phone.wavex (its key, the server and the server key)
 sudo wavex up -config phone.wavex -route-all     # on the device (Linux), with wavex from the same release
@@ -256,10 +261,10 @@ Being precise about the limits is part of being secure:
 - **Recognisable on the wire.** A deep-packet-inspection system can identify WAVEX's packet layout, so a network
   that blocks VPNs can block it. Stealth transports (below) are on the roadmap.
 - **The endpoints.** A compromised device or node sees the traffic it handles. Encryption ends there by design.
-- **Applying DNS, blocking IPv6 and the kill switch are the client's job.** The node pushes its DNS servers in the
-  handshake, so a client never has to guess, but the client must apply them, block IPv6 (the tunnel carries IPv4
-  today) and offer a kill switch. Every WAVEX Connect app must do all three; the Linux command-line client applies
-  DNS through systemd-resolved with `-route-all` and does not do the other two yet.
+- **Applying DNS, blocking IPv6 and the kill switch are the client's job.** The node pushes its DNS servers and,
+  when it has IPv6, the device's IPv6 address in the handshake, but the client must apply them, block IPv6 when
+  the node offers none, and offer a kill switch. Every WAVEX Connect app must do all three; the Linux command-line
+  client does the first two with `-route-all` (DNS through systemd-resolved) and has no kill switch yet.
 - **Key erasure in memory.** Session keys are dropped the moment a session ends and never live longer than 3
   minutes, but Go cannot guarantee that the memory holding them is overwritten at once (the garbage collector
   reuses it later). An attacker who can read the server's memory sees the keys of current sessions anyway.

@@ -74,9 +74,10 @@ func main() {
 		fs.StringVar(&cfg.key, "key", "/etc/wavex/server.key", "private key file")
 		fs.StringVar(&cfg.peers, "peers", "/etc/wavex/peers.json", "authorized devices (by hand or from your control plane)")
 		fs.StringVar(&cfg.listen, "listen", ":51900", "UDP addresses, comma-separated (e.g. :51900,:443 for networks that only let UDP 443 through)")
-		dns := fs.String("dns", "1.1.1.1,9.9.9.9", "DNS servers sent to devices in the handshake (IPv4, comma-separated, up to 4; empty: none)")
+		dns := fs.String("dns", "1.1.1.1,9.9.9.9", "DNS servers sent to devices in the handshake (IPv4 or IPv6, comma-separated, up to 4; empty: none)")
 		fs.StringVar(&cfg.ifname, "tun", "wavex0", "TUN interface")
 		fs.StringVar(&cfg.addr, "addr", "10.69.0.1/16", "interface address")
+		fs.StringVar(&cfg.addr6, "addr6", "", "IPv6 /64 for the tunnel (e.g. a random fd00::/8 prefix); empty: IPv4 only")
 		fs.StringVar(&cfg.stats, "stats", "/run/wavex/stats.json", "live counts for monitoring (JSON)")
 		fs.StringVar(&cfg.logging, "logging", "/etc/wavex/logging.json", `log switches: {"server":true,"handshakes":false}`)
 		fs.StringVar(&cfg.control, "control", defaultControl, "control socket for the wavex-gateway command (root only)")
@@ -102,14 +103,14 @@ func main() {
 var version = "dev" // set at release: -ldflags "-X main.version=v1.0.0"
 
 type config struct {
-	key, peers, listen, ifname, addr, stats, logging, control, state string
-	workers                                                          int
-	dns                                                              []netip.Addr
+	key, peers, listen, ifname, addr, addr6, stats, logging, control, state string
+	workers                                                                 int
+	dns                                                                     []netip.Addr
 }
 
 type peer struct {
 	key      [32]byte
-	ip       netip.Addr
+	ip, ip6  netip.Addr // ip6 is invalid when the node has no IPv6
 	mu       sync.Mutex
 	current  *core.Session // sends and receives
 	previous *core.Session // receives only, briefly: in-flight packets under the old keys still decrypt
@@ -130,6 +131,8 @@ type server struct {
 	pub   string
 	self  netip.Addr   // the node's own tunnel address (devices may reach it: ping, DNS on the node)
 	pool  netip.Prefix // the tunnel network: devices may not reach each other inside it
+	self6 netip.Addr   // the same for IPv6, when -addr6 is set (invalid otherwise)
+	pool6 netip.Prefix
 
 	// Read on every packet, so lock-free: tunnel IP → peer and session index → peer.
 	byIP    sync.Map
@@ -201,6 +204,18 @@ func run(cfg config) error {
 		byKey: map[[32]byte]*peer{}, limiter: map[string]*bucket{}, hsQueue: make(chan handshakeJob, handshakeQueue),
 	}
 	s.resp = &core.Responder{Static: kp, Auth: s, DNS: cfg.dns}
+	if cfg.addr6 != "" {
+		p6, err := netip.ParsePrefix(cfg.addr6)
+		if err != nil || !p6.Addr().Is6() || p6.Bits() != 64 {
+			return fmt.Errorf("-addr6: want an IPv6 /64 such as fd12:3456:789a::/64, got %q", cfg.addr6)
+		}
+		s.pool6, s.self6 = p6.Masked(), core.TunnelIPv6(p6, s.self)
+		_ = os.WriteFile("/proc/sys/net/ipv6/conf/"+cfg.ifname+"/disable_ipv6", []byte("0"), 0o644)
+		if err := tun.Configure(cfg.ifname, netip.PrefixFrom(s.self6, 64).String(), core.TunnelMTU); err != nil {
+			return err
+		}
+		s.resp.IPv6 = s.pool6
+	}
 	s.logs.load(cfg.logging)
 	if err := s.loadPeers(cfg.peers); err != nil {
 		log.Printf("peers: %v (no clients can connect until it exists)", err)
@@ -323,6 +338,9 @@ func (s *server) usableTunnelIP(ip netip.Addr) bool {
 func (s *server) dropLocked(k [32]byte, p *peer) {
 	delete(s.byKey, k)
 	s.byIP.CompareAndDelete(p.ip, p)
+	if p.ip6.IsValid() {
+		s.byIP.CompareAndDelete(p.ip6, p)
+	}
 	p.mu.Lock()
 	for _, c := range []*core.Session{p.current, p.previous, p.next} {
 		if c != nil {
@@ -437,10 +455,10 @@ func (s *server) data(conn *net.UDPConn, dev *os.File, pkt []byte, from *net.UDP
 		}
 		return
 	}
-	if src, ok := ipv4Source(plain); !ok || src != p.ip {
-		return // a client may only send as its own tunnel address
+	if src, ok := ipSource(plain); !ok || (src != p.ip && (!p.ip6.IsValid() || src != p.ip6)) {
+		return // a client may only send as its own tunnel addresses
 	}
-	if dst, ok := ipv4Dest(plain); ok && s.pool.Contains(dst) && dst != s.self {
+	if dst, ok := ipDest(plain); ok && ((s.pool.Contains(dst) && dst != s.self) || (s.pool6.IsValid() && s.pool6.Contains(dst) && dst != s.self6)) {
 		return // devices may not reach each other (the node firewall blocks this too)
 	}
 	_, _ = dev.Write(plain)
@@ -472,6 +490,10 @@ func (s *server) handshake(j handshakeJob) {
 		p = &peer{key: res.Client, ip: res.TunnelIP, since: j.at}
 		s.byKey[res.Client] = p
 		s.byIP.Store(res.TunnelIP, p)
+		if s.pool6.IsValid() {
+			p.ip6 = core.TunnelIPv6(s.pool6, res.TunnelIP)
+			s.byIP.Store(p.ip6, p)
+		}
 	}
 	s.mu.Unlock()
 	p.mu.Lock()
@@ -509,7 +531,7 @@ func (s *server) fromTun(dev *os.File) {
 		if err != nil {
 			log.Fatalf("tun: %v", err)
 		}
-		dst, ok := ipv4Dest(buf[:n])
+		dst, ok := ipDest(buf[:n])
 		if !ok {
 			continue
 		}
@@ -608,18 +630,25 @@ func (s *server) allow(ip string, now time.Time) bool {
 	return true
 }
 
-func ipv4Source(p []byte) (netip.Addr, bool) {
-	if len(p) < 20 || p[0]>>4 != 4 {
-		return netip.Addr{}, false
+// ipSource and ipDest read an IPv4 or IPv6 packet's addresses.
+func ipSource(p []byte) (netip.Addr, bool) {
+	switch {
+	case len(p) >= 20 && p[0]>>4 == 4:
+		return netip.AddrFrom4([4]byte(p[12:16])), true
+	case len(p) >= 40 && p[0]>>4 == 6:
+		return netip.AddrFrom16([16]byte(p[8:24])), true
 	}
-	return netip.AddrFrom4([4]byte(p[12:16])), true
+	return netip.Addr{}, false
 }
 
-func ipv4Dest(p []byte) (netip.Addr, bool) {
-	if len(p) < 20 || p[0]>>4 != 4 {
-		return netip.Addr{}, false
+func ipDest(p []byte) (netip.Addr, bool) {
+	switch {
+	case len(p) >= 20 && p[0]>>4 == 4:
+		return netip.AddrFrom4([4]byte(p[16:20])), true
+	case len(p) >= 40 && p[0]>>4 == 6:
+		return netip.AddrFrom16([16]byte(p[24:40])), true
 	}
-	return netip.AddrFrom4([4]byte(p[16:20])), true
+	return netip.Addr{}, false
 }
 
 func dirOf(path string) string {
@@ -642,8 +671,8 @@ func parseDNS(list string) ([]netip.Addr, error) {
 			continue
 		}
 		a, err := netip.ParseAddr(f)
-		if err != nil || !a.Is4() {
-			return nil, fmt.Errorf("-dns: %q is not an IPv4 address", f)
+		if err != nil {
+			return nil, fmt.Errorf("-dns: %q is not an IP address", f)
 		}
 		out = append(out, a)
 	}
