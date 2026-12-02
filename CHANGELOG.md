@@ -28,6 +28,9 @@ First public version of WAVEX.
   matching IPv6 address, with the same isolation, LAN and metadata protection, and NAT66 to the internet.
   Without IPv6 on the server, the client blocks IPv6 on `-route-all` so nothing leaks, and restores the
   network when it disconnects.
+- **Small handshakes** for networks that drop large datagrams: after two unanswered attempts the device sends its
+  init in fragments of at most 700 bytes and gets the response the same way (tested on a path dropping
+  datagrams of 1,240 bytes and more).
 - The client backs off (up to every 2 minutes) when the server stops answering for long, as it does for a device
   that was removed, and says so in its log.
 - Repository laid out by component: `core/`, `gateway/`, `cli/`, `tools/`. The SDK and the apps have their own

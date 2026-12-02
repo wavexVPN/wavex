@@ -283,7 +283,7 @@ Being precise about the limits is part of being secure:
 | Built-in DoS cookies | Yes | Yes | No | Yes (IKE cookies) |
 | Roaming without a new handshake | Yes | Yes | Partly | With MOBIKE |
 | Data overhead per packet | 32 bytes | 32 bytes | ~40+ bytes | ~50+ bytes |
-| Init packet size | 1,332 bytes | 148 bytes | Varies | Varies |
+| Init packet size | 1,332 bytes (or 700-byte fragments on networks that drop large packets) | 148 bytes | Varies | Varies |
 | Runs in | User space (Go) | Kernel or user space | User space | Kernel |
 | Code to audit | ~650 lines core | ~4,000 lines (kernel) | ~70,000+ lines | Large |
 | Independent audit | **Not yet** | Yes, formally verified | Yes | Yes |
@@ -407,13 +407,15 @@ rejected cleanly rather than misread.
 | Response (2) | node → device | `type ‖ 1 ‖ 00 ‖ sender(4) ‖ receiver(4) ‖ ML-KEM ciphertext(1088) ‖ Noise(e, ee, se, psk){ options } ‖ mac1 ‖ mac2` | 1,186 B + 6 per IPv4 DNS server |
 | Cookie (4) | node → device | `type ‖ 1 ‖ 00 ‖ receiver(4) ‖ nonce(24) ‖ XChaCha20-Poly1305(cookie(16))`, AD = the init's mac1 | 64 B |
 | Data (3) | both | `type ‖ 1 ‖ 00 ‖ receiver(4) ‖ counter(8) ‖ ChaCha20-Poly1305(IP packet)`, header as AD | packet + 32 B |
+| Fragment (5) | both | `type ‖ 1 ‖ 00 ‖ message id(4) ‖ index(1) ‖ count(1) ‖ chunk`: an init or response split for networks that drop large datagrams | at most 700 B |
 
 | Constant | Value |
 |---|---|
 | Noise protocol name | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` |
 | Prologue | `WAVEX v1` |
 | PSK derivation | `HKDF-SHA256(ikm = ML-KEM secret, salt = SHA-256(encapsulation key ‖ ciphertext), info = "wavex v1 mlkem psk")`, 32 bytes |
-| Options | `type(1) ‖ length(1) ‖ value`, at most 512 bytes; unknown types are skipped. 1 = tunnel IPv4 (4), 2 = tunnel IPv6 (16), 3 = DNS server (4 or 16, at most 4) |
+| Options | `type(1) ‖ length(1) ‖ value`, at most 512 bytes; unknown types are skipped. 1 = tunnel IPv4 (4), 2 = tunnel IPv6 (16), 3 = DNS server (4 or 16, at most 4), 16 = small replies (init, empty: send the response in fragments) |
+| Small handshakes | after two unanswered full-size inits, a device sends its init in fragments of at most 700 bytes and asks for the response the same way; the node reassembles at most 4,096 handshakes at once, each for at most 2 s |
 | Clock tolerance | an init timestamp may be at most 3 minutes ahead of the node's clock |
 | mac1 key | `BLAKE2s("mac1----" ‖ receiver public key)` |
 | MACs | keyed BLAKE2s-128 |

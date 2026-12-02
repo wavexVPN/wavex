@@ -68,3 +68,22 @@ func FuzzClientResponse(f *testing.F) {
 		_, _ = ch.ReadCookie(body)
 	})
 }
+
+// Fragments arrive from anyone, before any authentication: no input may panic or grow the table without bound.
+func FuzzReassembler(f *testing.F) {
+	server, client, _ := setup(f)
+	frags, _, err := NewInitSmall(client, server.Public, 7, time.Now(), nil)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(frags[0], frags[1])
+	f.Add([]byte{TypeFragment, Version, 0, 0, 1, 0, 0, 0, 0, 2}, []byte{TypeFragment, Version, 0, 0, 1, 0, 0, 0, 1, 2, 7})
+	f.Fuzz(func(t *testing.T, a, b []byte) {
+		var r Reassembler
+		now := time.Now()
+		r.Add("src", a, now)
+		if msg, ok := r.Add("src", b, now); ok && len(msg) > maxReassembled {
+			t.Fatalf("reassembled %d bytes", len(msg))
+		}
+	})
+}

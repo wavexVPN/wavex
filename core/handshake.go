@@ -70,6 +70,20 @@ func NewInit(client KeyPair, serverPub []byte, localIndex uint32, now time.Time)
 
 // NewInitWithCookie is NewInit carrying mac2 from a cookie the server sent (needed while it's under load).
 func NewInitWithCookie(client KeyPair, serverPub []byte, localIndex uint32, now time.Time, cookie []byte) ([]byte, *ClientHandshake, error) {
+	return newInit(client, serverPub, localIndex, now, cookie, nil)
+}
+
+// NewInitSmall is NewInitWithCookie for networks that drop large datagrams: the init comes back as fragments
+// (send them all), and the node is asked to fragment its response too.
+func NewInitSmall(client KeyPair, serverPub []byte, localIndex uint32, now time.Time, cookie []byte) ([][]byte, *ClientHandshake, error) {
+	init, ch, err := newInit(client, serverPub, localIndex, now, cookie, appendOption(nil, OptSmallReplies, nil))
+	if err != nil {
+		return nil, nil, err
+	}
+	return Fragment(init), ch, nil
+}
+
+func newInit(client KeyPair, serverPub []byte, localIndex uint32, now time.Time, cookie, options []byte) ([]byte, *ClientHandshake, error) {
 	if len(serverPub) != 32 {
 		return nil, nil, ErrKeyLength
 	}
@@ -83,7 +97,7 @@ func NewInitWithCookie(client KeyPair, serverPub []byte, localIndex uint32, now 
 	}
 	ts := timestamp(now)
 	ek := dk.EncapsulationKey().Bytes()
-	payload := append(ts[:], ek...) // then options; none from the client yet
+	payload := append(append(ts[:], ek...), options...)
 	out := make([]byte, headerInit, headerInit+2048)
 	putHeader(out, TypeInit, localIndex)
 	out, _, _, err = hs.WriteMessage(out, payload)
@@ -203,6 +217,8 @@ type HandshakeResult struct {
 	Client   [32]byte
 	TunnelIP netip.Addr
 	Response []byte
+	// SmallReplies: the device asked for the response in fragments (send Fragment(Response)).
+	SmallReplies bool
 }
 
 // Respond validates an init packet and builds the response. localIndex names the new session.
@@ -235,8 +251,12 @@ func (r *Responder) Respond(pkt []byte, localIndex uint32, now time.Time) (*Hand
 		return nil, ErrShort
 	}
 	ekBytes := payload[12 : 12+mlkem.EncapsulationKeySize768]
-	if err := parseOptions(payload[12+mlkem.EncapsulationKeySize768:], func(byte, []byte) error { return nil }); err != nil {
-		return nil, err // the client sends none yet; later ones must at least be well-formed
+	small := false
+	if err := parseOptions(payload[12+mlkem.EncapsulationKeySize768:], func(typ byte, _ []byte) error {
+		small = small || typ == OptSmallReplies
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	var ts [12]byte
 	copy(ts[:], payload[:12])
@@ -292,5 +312,5 @@ func (r *Responder) Respond(pkt []byte, localIndex uint32, now time.Time) (*Hand
 	}
 	r.last[client] = ts // only after everything checked out
 	r.mu.Unlock()
-	return &HandshakeResult{Session: newSession(localIndex, remote, send, recv, now), Client: client, TunnelIP: ip, Response: out}, nil
+	return &HandshakeResult{Session: newSession(localIndex, remote, send, recv, now), Client: client, TunnelIP: ip, Response: out, SmallReplies: small}, nil
 }

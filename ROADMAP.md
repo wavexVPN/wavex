@@ -26,6 +26,7 @@ we intend to build it in, and why. Status is kept honest: **done** means built a
 | Anyone can run a server: one-line install, `setup`, `add` / `remove` / `list`, device files | done |
 | Debian and Ubuntu packages (`apt install`), clean remove and purge | done |
 | Devices kept off the server's LAN and the cloud metadata service | done |
+| Small handshakes (700-byte fragments) for networks that drop large datagrams | done |
 | IPv6 inside the tunnel, and IPv6 blocked (no leak) when a server has none | done |
 | Hardening before 1.0: ML-KEM ciphertext bound into the PSK, extensible handshake options, clock tolerance, handshake timestamps kept across restarts | done |
 | Operator commands: status, users, monitor, logs, debug logging with automatic switch-off | done |
@@ -54,7 +55,6 @@ In their own repositories: [wavex-sdk](https://github.com/wavexVPN/wavex-sdk) an
 | Bindings: C ABI, Kotlin (Android), Swift (iOS, macOS), Windows | Through gomobile and a C library over WAVEX Core. |
 | WAVEX Connect apps: Windows (Wintun), macOS and iOS (NetworkExtension), Android (VpnService), Linux | iOS extensions have a 50 MB memory ceiling; the engine must fit. |
 | Built-in network security: kill switch, DNS protection, IPv6 leak protection, split tunnelling | Required in every app before release. |
-| Smaller first handshake packet | The 1,332-byte init can fragment on low-MTU mobile networks. |
 
 ## Phase 3 — Gateway reach and speed
 

@@ -404,3 +404,51 @@ func TestIPv6Option(t *testing.T) {
 		t.Fatalf("IPv6 tunnel address %v", ch.TunnelIP6)
 	}
 }
+
+// The whole handshake in fragments of at most FragmentSize bytes, delivered out of order.
+func TestSmallHandshake(t *testing.T) {
+	server, client, r := setup(t)
+	now := time.Now()
+	frags, ch, err := NewInitSmall(client, server.Public, 7, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frags) != 2 {
+		t.Fatalf("%d init fragments", len(frags))
+	}
+	var srv, cli Reassembler
+	var init []byte
+	for _, f := range [][]byte{frags[1], frags[0]} {
+		if len(f) > FragmentSize {
+			t.Fatalf("fragment of %d bytes", len(f))
+		}
+		if msg, ok := srv.Add("1.2.3.4:5", f, now); ok {
+			init = msg
+		}
+	}
+	res, err := r.Respond(init, 42, now)
+	if err != nil || !res.SmallReplies {
+		t.Fatalf("respond: %v, small replies %v", err, res != nil && res.SmallReplies)
+	}
+	var resp []byte
+	for _, f := range Fragment(res.Response) {
+		if len(f) > FragmentSize {
+			t.Fatalf("response fragment of %d bytes", len(f))
+		}
+		if msg, ok := cli.Add("node", f, now); ok {
+			resp = msg
+		}
+	}
+	if _, _, err := ch.Finish(resp, now); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	// a fragment set from long ago is not completed by a late fragment
+	var late Reassembler
+	late.Add("x", frags[0], now)
+	if _, ok := late.Add("x", frags[1], now.Add(3*time.Second)); ok {
+		t.Error("an expired fragment set was completed")
+	}
+	if _, ok := late.Add("x", []byte{TypeFragment, Version, 0, 0, 1, 0, 0, 0, 9, 9, 1}, now); ok {
+		t.Error("a fragment with an impossible count was accepted")
+	}
+}

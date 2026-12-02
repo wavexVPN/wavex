@@ -143,6 +143,7 @@ type server struct {
 	names     map[[32]byte]string // from peers.json, for the operator's eyes only
 	byKey     map[[32]byte]*peer
 	limiter   map[string]*bucket
+	frags     core.Reassembler // handshakes from devices on networks that drop large datagrams
 	peersMod  time.Time
 	peersLoad sync.Mutex
 
@@ -409,6 +410,10 @@ func (s *server) packet(conn *net.UDPConn, dev *os.File, pkt []byte, from *net.U
 		}
 	case core.TypeData:
 		s.data(conn, dev, pkt, from, now)
+	case core.TypeFragment:
+		if msg, ok := s.frags.Add(from.String(), pkt, now); ok && core.PacketType(msg) == core.TypeInit {
+			s.packet(conn, dev, msg, from, now) // the whole init: same checks as one that arrived in one piece
+		}
 	}
 }
 
@@ -508,7 +513,13 @@ func (s *server) handshake(j handshakeJob) {
 	s.byIndex.Store(idx, p) // only now can data for the new keys find it
 	p.lastHandshake.Store(j.at.Unix())
 	s.hsOK.Add(1)
-	_, _ = j.conn.WriteToUDP(res.Response, j.from)
+	if res.SmallReplies { // the device's network drops large datagrams
+		for _, f := range core.Fragment(res.Response) {
+			_, _ = j.conn.WriteToUDP(f, j.from)
+		}
+	} else {
+		_, _ = j.conn.WriteToUDP(res.Response, j.from)
+	}
 	s.logs.handshake("ok %s ip=%s from=%s took=%s", shortKey(res.Client), res.TunnelIP, j.from, time.Since(started).Round(10*time.Microsecond))
 }
 

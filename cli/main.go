@@ -113,7 +113,13 @@ type client struct {
 	// an unanswered probe means the session is gone (say, the node restarted), and we reconnect at once.
 	unanswered, probe atomic.Int64
 	reconnecting      atomic.Bool
-	downSince         atomic.Int64 // when the node stopped answering (unix ns; 0 = it answers)
+
+	// small: this network has dropped full-size handshakes, so they go in fragments from now on.
+	// noReply counts handshakes sent since the node last answered.
+	small     atomic.Bool
+	noReply   atomic.Int32
+	frags     core.Reassembler
+	downSince atomic.Int64 // when the node stopped answering (unix ns; 0 = it answers)
 }
 
 // probeAfter: silence this long starts a keepalive probe; the same again without an answer means dead.
@@ -135,6 +141,7 @@ func (c *client) send(pkt []byte) {
 
 // answered: the node sent something valid, so the session is alive.
 func (c *client) answered() {
+	c.noReply.Store(0)
 	c.downSince.Store(0)
 	c.unanswered.Store(0)
 	c.probe.Store(0)
@@ -300,6 +307,10 @@ func (c *client) packet(dev *os.File, pkt []byte) {
 		c.finish(pkt)
 	case core.TypeCookie:
 		c.takeCookie(pkt)
+	case core.TypeFragment:
+		if msg, ok := c.frags.Add("node", pkt, time.Now()); ok {
+			c.packet(dev, msg)
+		}
 	case core.TypeData:
 		c.mu.Lock()
 		s := c.sess
@@ -320,17 +331,24 @@ func (c *client) packet(dev *os.File, pkt []byte) {
 func (c *client) connect() (ip interface{ String() string }, err error) {
 	buf := make([]byte, core.MaxPacket)
 	for attempt := 1; attempt <= 6; attempt++ {
-		init, hs, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), time.Now(), c.freshCookie())
+		hs, err := c.sendInit(time.Now(), c.freshCookie())
 		if err != nil {
 			return nil, err
 		}
-		_, _ = c.conn.WriteToUDP(init, c.srv)
 		_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		var n int
-		for {
-			var from *net.UDPAddr
-			if n, from, err = c.conn.ReadFromUDP(buf); err != nil || c.fromNode(from) {
+		var msg []byte
+		for msg == nil {
+			n, from, rerr := c.conn.ReadFromUDP(buf)
+			if err = rerr; err != nil {
 				break
+			}
+			if !c.fromNode(from) {
+				continue
+			}
+			if core.PacketType(buf[:n]) != core.TypeFragment {
+				msg = buf[:n]
+			} else if whole, ok := c.frags.Add("node", buf[:n], time.Now()); ok {
+				msg = whole
 			}
 		}
 		_ = c.conn.SetReadDeadline(time.Time{})
@@ -338,15 +356,15 @@ func (c *client) connect() (ip interface{ String() string }, err error) {
 			log.Printf("handshake attempt %d: %v", attempt, err)
 			continue
 		}
-		if core.PacketType(buf[:n]) == core.TypeCookie { // the node is busy: prove our address and retry at once
-			if cookie, err := hs.ReadCookie(buf[:n]); err == nil {
+		if core.PacketType(msg) == core.TypeCookie { // the node is busy: prove our address and retry at once
+			if cookie, err := hs.ReadCookie(msg); err == nil {
 				c.mu.Lock()
 				c.cookie, c.cookieAt = cookie, time.Now()
 				c.mu.Unlock()
 			}
 			continue
 		}
-		sess, addr, err := hs.Finish(buf[:n], time.Now())
+		sess, addr, err := hs.Finish(msg, time.Now())
 		if err != nil {
 			return nil, fmt.Errorf("handshake: %w", err)
 		}
@@ -397,14 +415,38 @@ func (c *client) takeCookie(pkt []byte) {
 	if err != nil {
 		return
 	}
-	init, next, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), time.Now(), cookie)
-	if err != nil {
-		return
-	}
 	c.mu.Lock()
-	c.cookie, c.cookieAt, c.pending = cookie, time.Now(), next
+	c.cookie, c.cookieAt = cookie, time.Now()
 	c.mu.Unlock()
+	if next, err := c.sendInit(time.Now(), cookie); err == nil {
+		c.mu.Lock()
+		c.pending = next
+		c.mu.Unlock()
+	}
+}
+
+// sendInit sends a new handshake. Once two in a row went unanswered, it sends it in fragments (and asks for the
+// response in fragments): some mobile networks drop datagrams the size of a full handshake.
+func (c *client) sendInit(now time.Time, cookie []byte) (*core.ClientHandshake, error) {
+	if c.noReply.Add(1) > 2 && !c.small.Swap(true) {
+		log.Printf("no answer to full-size handshakes: switching to small packets")
+	}
+	if c.small.Load() {
+		frags, hs, err := core.NewInitSmall(c.kp, c.srvPub[:], index(), now, cookie)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range frags {
+			_, _ = c.conn.WriteToUDP(f, c.srv)
+		}
+		return hs, nil
+	}
+	init, hs, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), now, cookie)
+	if err != nil {
+		return nil, err
+	}
 	_, _ = c.conn.WriteToUDP(init, c.srv)
+	return hs, nil
 }
 
 func (c *client) freshCookie() []byte {
@@ -457,12 +499,10 @@ func (c *client) maintain() {
 				continue
 			}
 			lastInit = now
-			init, hs, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), now, c.freshCookie())
-			if err == nil {
+			if hs, err := c.sendInit(now, c.freshCookie()); err == nil {
 				c.mu.Lock()
 				c.pending = hs
 				c.mu.Unlock()
-				_, _ = c.conn.WriteToUDP(init, c.srv)
 			}
 			continue
 		}
