@@ -79,7 +79,8 @@ func main() {
 		fs.StringVar(&cfg.addr, "addr", "10.69.0.1/16", "interface address")
 		fs.StringVar(&cfg.stats, "stats", "/run/wavex/stats.json", "live counts for monitoring (JSON)")
 		fs.StringVar(&cfg.logging, "logging", "/etc/wavex/logging.json", `log switches: {"server":true,"handshakes":false}`)
-		fs.StringVar(&cfg.control, "control", defaultControl, "control socket for the wavex command (root only)")
+		fs.StringVar(&cfg.control, "control", defaultControl, "control socket for the wavex-gateway command (root only)")
+		fs.StringVar(&cfg.state, "state", "/var/lib/wavex/handshakes", "where handshake timestamps are kept across restarts")
 		fs.IntVar(&cfg.workers, "workers", runtime.NumCPU(), "sockets and TUN queues (one per core)")
 		_ = fs.Parse(os.Args[2:])
 		var err error
@@ -101,9 +102,9 @@ func main() {
 var version = "dev" // set at release: -ldflags "-X main.version=v1.0.0"
 
 type config struct {
-	key, peers, listen, ifname, addr, stats, logging, control string
-	workers                                                   int
-	dns                                                       []netip.Addr
+	key, peers, listen, ifname, addr, stats, logging, control, state string
+	workers                                                          int
+	dns                                                              []netip.Addr
 }
 
 type peer struct {
@@ -204,6 +205,7 @@ func run(cfg config) error {
 	if err := s.loadPeers(cfg.peers); err != nil {
 		log.Printf("peers: %v (no clients can connect until it exists)", err)
 	}
+	s.loadTimestamps()
 	log.Printf("wavex-gateway listening on %s (%d workers), %s on %s, DNS %v, public key %s", cfg.listen, cfg.workers, cfg.addr, cfg.ifname, cfg.dns, s.pub)
 	log.Printf("logging: %s", s.logs.describe())
 
@@ -537,7 +539,12 @@ func (s *server) fromTun(dev *os.File) {
 // housekeeping: reload peers and log switches, expire dead sessions, publish live counts for monitoring.
 func (s *server) housekeeping() {
 	_ = os.MkdirAll(dirOf(s.cfg.stats), 0o755)
+	var savedAt uint64
 	for range time.Tick(10 * time.Second) {
+		if n := s.hsOK.Load(); n != savedAt { // only after new handshakes
+			s.saveTimestamps()
+			savedAt = n
+		}
 		if err := s.loadPeers(s.cfg.peers); err != nil && !os.IsNotExist(err) {
 			log.Printf("peers: %v", err)
 		}

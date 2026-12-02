@@ -279,7 +279,7 @@ func TestWireSizes(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _ := cs.Seal(make([]byte, 100), now)
-	if len(init) != 1332 || len(res.Response) != 1184 || len(data) != 100+32 || cookieReplySize != 64 {
+	if len(init) != 1332 || len(res.Response) != 1186 || len(data) != 100+32 || cookieReplySize != 64 {
 		t.Fatalf("init %d, response %d, data overhead %d, cookie %d", len(init), len(res.Response), len(data)-100, cookieReplySize)
 	}
 }
@@ -301,12 +301,89 @@ func TestDNSPush(t *testing.T) {
 	if _, ip, err := ch.Finish(res.Response, now); err != nil || ip != netip.MustParseAddr("10.69.0.2") {
 		t.Fatalf("finish: %v %v", ip, err)
 	}
-	// the IPv6 entry is skipped and the list stops at MaxDNS entries considered
-	want := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("9.9.9.9"), netip.MustParseAddr("8.8.8.8")}
-	if len(ch.DNS) != len(want) || ch.DNS[0] != want[0] || ch.DNS[1] != want[1] || ch.DNS[2] != want[2] {
+	// IPv4 and IPv6 servers both travel; the list stops at MaxDNS
+	want := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("9.9.9.9"), netip.MustParseAddr("2606:4700::1111"),
+		netip.MustParseAddr("8.8.8.8")}
+	if len(ch.DNS) != len(want) {
 		t.Fatalf("dns %v, want %v", ch.DNS, want)
 	}
-	if len(res.Response) != 1184+4*len(want) {
+	for i := range want {
+		if ch.DNS[i] != want[i] {
+			t.Fatalf("dns %v, want %v", ch.DNS, want)
+		}
+	}
+	if len(res.Response) != 1186+6*3+18 {
 		t.Fatalf("response %d bytes", len(res.Response))
+	}
+}
+
+func TestOptions(t *testing.T) {
+	b := appendOption(nil, OptTunnelIPv4, []byte{10, 69, 0, 2})
+	b = appendOption(b, 200, []byte("a future option")) // unknown: skipped, not an error
+	b = appendOption(b, OptDNS, []byte{1, 1, 1, 1})
+	var got []byte
+	if err := parseOptions(b, func(typ byte, v []byte) error { got = append(got, typ); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string([]byte{OptTunnelIPv4, 200, OptDNS}) {
+		t.Fatalf("options seen: %v", got)
+	}
+	for _, bad := range [][]byte{{OptDNS}, {OptDNS, 4, 1, 1}, make([]byte, maxOptions+1)} {
+		if err := parseOptions(bad, func(byte, []byte) error { return nil }); err == nil {
+			t.Errorf("malformed options % x accepted", bad[:min(len(bad), 4)])
+		}
+	}
+}
+
+// A device whose clock runs ahead is refused, so it can never leave a future timestamp behind that would lock it
+// out once its clock is corrected.
+func TestClockAhead(t *testing.T) {
+	server, client, r := setup(t)
+	now := time.Now()
+	init, _, _ := NewInit(client, server.Public, 7, now.Add(MaxClockAhead+time.Minute))
+	if _, err := r.Respond(init, 42, now); !errors.Is(err, ErrClockAhead) {
+		t.Fatalf("future init: %v", err)
+	}
+	init, _, _ = NewInit(client, server.Public, 8, now) // the corrected clock still gets in
+	if _, err := r.Respond(init, 43, now); err != nil {
+		t.Fatalf("after correction: %v", err)
+	}
+	init, _, _ = NewInit(client, server.Public, 9, now.Add(-time.Hour)) // a clock behind is fine on first contact
+	if _, err := (&Responder{Static: server, Auth: r.Auth}).Respond(init, 44, now); err != nil {
+		t.Fatalf("clock behind: %v", err)
+	}
+}
+
+// Timestamps saved before a restart stop a recorded init from being replayed after it.
+func TestTimestampsSurviveRestart(t *testing.T) {
+	server, client, r := setup(t)
+	now := time.Now()
+	init, _, _ := NewInit(client, server.Public, 7, now)
+	if _, err := r.Respond(init, 42, now); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &Responder{Static: server, Auth: r.Auth}
+	restarted.RestoreTimestamps(r.Timestamps())
+	if _, err := restarted.Respond(init, 43, now); !errors.Is(err, ErrStaleInit) {
+		t.Fatalf("replay after restart: %v", err)
+	}
+}
+
+// The PSK depends on the exact ML-KEM ciphertext: a response with another ciphertext doesn't complete.
+func TestCiphertextBound(t *testing.T) {
+	server, client, r := setup(t)
+	now := time.Now()
+	init, ch, _ := NewInit(client, server.Public, 7, now)
+	res, err := r.Respond(init, 42, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := bytes.Clone(res.Response)
+	bad[headerResp+5] ^= 1
+	k := labelKey("mac1----", client.Public) // re-MAC so the change reaches ML-KEM instead of failing mac1
+	m := mac(k[:], bad[:len(bad)-macsSize])
+	copy(bad[len(bad)-macsSize:], m[:])
+	if _, _, err := ch.Finish(bad, now); err == nil {
+		t.Fatal("a changed ciphertext completed the handshake")
 	}
 }

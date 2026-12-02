@@ -3,5 +3,5 @@ set -e
 
 # Purge deletes the node key and the device list: devices can't connect to this server again.
 if [ "$1" = "purge" ]; then
-  rm -rf /etc/wavex
+  rm -rf /etc/wavex /var/lib/wavex
 fi

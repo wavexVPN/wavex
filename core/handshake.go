@@ -22,9 +22,18 @@ type KeyPair = noise.DHKey
 // GenerateKeyPair makes a new static identity.
 func GenerateKeyPair() (KeyPair, error) { return noise.DH25519.GenerateKeypair(rand.Reader) }
 
-func pskFrom(sharedSecret []byte) ([]byte, error) {
-	return hkdf.Key(sha256.New, sharedSecret, nil, "wavex v1 mlkem psk", 32)
+// pskFrom turns the ML-KEM shared secret into the Noise PSK. The salt binds the encapsulation key and the
+// ciphertext too (as hybrid KEM combiners such as X-Wing do), so the PSK belongs to exactly this exchange.
+func pskFrom(sharedSecret, encapsulationKey, ciphertext []byte) ([]byte, error) {
+	h := sha256.New()
+	h.Write(encapsulationKey)
+	h.Write(ciphertext)
+	return hkdf.Key(sha256.New, sharedSecret, h.Sum(nil), "wavex v1 mlkem psk", 32)
 }
+
+// MaxClockAhead: a handshake timestamp further ahead of the server's clock is refused. Otherwise a device whose
+// clock was once wrong would leave a future timestamp behind, and every later handshake would look stale.
+const MaxClockAhead = 3 * time.Minute
 
 func newHandshake(initiator bool, static KeyPair, peer []byte) (*noise.HandshakeState, error) {
 	return noise.NewHandshakeState(noise.Config{
@@ -40,11 +49,14 @@ func newHandshake(initiator bool, static KeyPair, peer []byte) (*noise.Handshake
 
 // ClientHandshake is the initiator's state between sending init and reading the response.
 type ClientHandshake struct {
-	// DNS is set by Finish: the resolvers the node told this device to use (inside the tunnel), so DNS never leaks.
-	DNS []netip.Addr
+	// Set by Finish: the resolvers the node told this device to use (inside the tunnel, so DNS never leaks), and
+	// the device's IPv6 tunnel address if the node gave one.
+	DNS       []netip.Addr
+	TunnelIP6 netip.Addr
 
 	hs        *noise.HandshakeState
 	dk        *mlkem.DecapsulationKey768
+	ek        []byte // dk's encapsulation key, as sent
 	index     uint32
 	serverPub []byte
 	clientPub []byte
@@ -70,7 +82,8 @@ func NewInitWithCookie(client KeyPair, serverPub []byte, localIndex uint32, now 
 		return nil, nil, err
 	}
 	ts := timestamp(now)
-	payload := append(ts[:], dk.EncapsulationKey().Bytes()...)
+	ek := dk.EncapsulationKey().Bytes()
+	payload := append(ts[:], ek...) // then options; none from the client yet
 	out := make([]byte, headerInit, headerInit+2048)
 	putHeader(out, TypeInit, localIndex)
 	out, _, _, err = hs.WriteMessage(out, payload)
@@ -78,7 +91,7 @@ func NewInitWithCookie(client KeyPair, serverPub []byte, localIndex uint32, now 
 		return nil, nil, err
 	}
 	out = appendMACs(out, serverPub, cookie)
-	ch := &ClientHandshake{hs: hs, dk: dk, index: localIndex, serverPub: serverPub, clientPub: client.Public}
+	ch := &ClientHandshake{hs: hs, dk: dk, ek: ek, index: localIndex, serverPub: serverPub, clientPub: client.Public}
 	copy(ch.mac1[:], out[len(out)-macsSize:len(out)-macSize])
 	return out, ch, nil
 }
@@ -103,7 +116,7 @@ func (c *ClientHandshake) Finish(pkt []byte, now time.Time) (*Session, netip.Add
 	if err != nil {
 		return nil, netip.Addr{}, ErrDecapsulate
 	}
-	psk, err := pskFrom(shared)
+	psk, err := pskFrom(shared, c.ek, ct)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
@@ -114,14 +127,25 @@ func (c *ClientHandshake) Finish(pkt []byte, now time.Time) (*Session, netip.Add
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
-	// tunnel IPv4 (4), then 0–MaxDNS DNS servers (4 each)
-	if len(payload) < 4 || (len(payload)-4)%4 != 0 || len(payload) > 4+4*MaxDNS {
-		return nil, netip.Addr{}, ErrBadTunnelIP
+	var ip netip.Addr
+	c.DNS, c.TunnelIP6 = c.DNS[:0], netip.Addr{}
+	err = parseOptions(payload, func(typ byte, v []byte) error {
+		switch {
+		case typ == OptTunnelIPv4 && len(v) == 4 && !ip.IsValid():
+			ip = netip.AddrFrom4([4]byte(v))
+		case typ == OptTunnelIPv6 && len(v) == 16 && !c.TunnelIP6.IsValid():
+			c.TunnelIP6 = netip.AddrFrom16([16]byte(v))
+		case typ == OptDNS && (len(v) == 4 || len(v) == 16) && len(c.DNS) < MaxDNS:
+			a, _ := netip.AddrFromSlice(v)
+			c.DNS = append(c.DNS, a)
+		}
+		return nil // unknown options are skipped
+	})
+	if err != nil {
+		return nil, netip.Addr{}, err
 	}
-	ip := netip.AddrFrom4([4]byte(payload[:4]))
-	c.DNS = c.DNS[:0]
-	for i := 4; i < len(payload); i += 4 {
-		c.DNS = append(c.DNS, netip.AddrFrom4([4]byte(payload[i:i+4])))
+	if !ip.IsValid() {
+		return nil, netip.Addr{}, ErrBadTunnelIP
 	}
 	return newSession(c.index, remote, send, recv, now), ip, nil
 }
@@ -143,6 +167,32 @@ type Responder struct {
 	last     map[[32]byte][12]byte
 	secret   [32]byte // cookie secret, rotated every CookieLifetime
 	secretAt time.Time
+}
+
+// Timestamps returns the newest handshake timestamp seen from each device, to be saved across a restart: without
+// them, a handshake recorded before the restart could be replayed once after it.
+func (r *Responder) Timestamps() map[[32]byte][12]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[[32]byte][12]byte, len(r.last))
+	for k, v := range r.last {
+		out[k] = v
+	}
+	return out
+}
+
+// RestoreTimestamps loads timestamps saved by Timestamps, keeping any newer one already seen.
+func (r *Responder) RestoreTimestamps(m map[[32]byte][12]byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.last == nil {
+		r.last = map[[32]byte][12]byte{}
+	}
+	for k, v := range m {
+		if cur, ok := r.last[k]; !ok || bytes.Compare(v[:], cur[:]) > 0 {
+			r.last[k] = v
+		}
+	}
 }
 
 // HandshakeResult is a new server-side session plus who it belongs to.
@@ -179,23 +229,30 @@ func (r *Responder) Respond(pkt []byte, localIndex uint32, now time.Time) (*Hand
 	if !ok {
 		return nil, ErrUnknownPeer
 	}
-	if len(payload) != 12+mlkem.EncapsulationKeySize768 {
+	if len(payload) < 12+mlkem.EncapsulationKeySize768 {
 		return nil, ErrShort
+	}
+	ekBytes := payload[12 : 12+mlkem.EncapsulationKeySize768]
+	if err := parseOptions(payload[12+mlkem.EncapsulationKeySize768:], func(byte, []byte) error { return nil }); err != nil {
+		return nil, err // the client sends none yet; later ones must at least be well-formed
 	}
 	var ts [12]byte
 	copy(ts[:], payload[:12])
+	if ahead := timestamp(now.Add(MaxClockAhead)); bytes.Compare(ts[:], ahead[:]) > 0 {
+		return nil, ErrClockAhead
+	}
 	r.mu.Lock()
 	prev, seen := r.last[client]
 	r.mu.Unlock()
 	if seen && bytes.Compare(ts[:], prev[:]) <= 0 {
 		return nil, ErrStaleInit
 	}
-	ek, err := mlkem.NewEncapsulationKey768(payload[12:])
+	ek, err := mlkem.NewEncapsulationKey768(ekBytes)
 	if err != nil {
 		return nil, err
 	}
 	shared, ct := ek.Encapsulate()
-	psk, err := pskFrom(shared)
+	psk, err := pskFrom(shared, ekBytes, ct)
 	if err != nil {
 		return nil, err
 	}
@@ -207,15 +264,12 @@ func (r *Responder) Respond(pkt []byte, localIndex uint32, now time.Time) (*Hand
 	binary.LittleEndian.PutUint32(out[8:12], remote)
 	out = append(out, ct...)
 	ip4 := ip.As4()
-	assign := append(make([]byte, 0, 4+4*MaxDNS), ip4[:]...)
+	assign := appendOption(make([]byte, 0, 6+18*MaxDNS), OptTunnelIPv4, ip4[:])
 	for i, d := range r.DNS {
 		if i == MaxDNS {
 			break
 		}
-		if d.Is4() {
-			d4 := d.As4()
-			assign = append(assign, d4[:]...)
-		}
+		assign = appendOption(assign, OptDNS, d.Unmap().AsSlice())
 	}
 	out, recv, send, err := hs.WriteMessage(out, assign) // responder: first CipherState decrypts what the client sends
 	if err != nil {

@@ -158,7 +158,11 @@ ML-KEM secret, and one who breaks ML-KEM still needs the X25519 secrets.
 
 - **Replayed init messages.** The timestamp in message 1 (TAI64N style: seconds and nanoseconds) must be newer
   than the last accepted one from the same device, or the node drops it. It is recorded only after the whole
-  handshake succeeded, and two copies racing on two cores can't both win.
+  handshake succeeded, two copies racing on two cores can't both win, and the node keeps these timestamps on
+  disk (`/var/lib/wavex`), so a handshake recorded before a restart can't be replayed after it.
+- **Clocks.** A timestamp more than 3 minutes ahead of the node's clock is refused. A device whose clock was once
+  wrong can't leave a future timestamp behind that would lock it out after its clock is corrected. A clock that
+  runs behind is fine: only the order of one device's own handshakes matters.
 - **Lost responses.** If message 2 is lost, nothing breaks: the node keeps using the current keys until it hears
   the device's first packet under the new ones (key confirmation, as in WireGuard).
 - **Forward secrecy.** Both sides use fresh ephemeral X25519 keys and a fresh ML-KEM key pair in every handshake,
@@ -256,9 +260,9 @@ Being precise about the limits is part of being secure:
   handshake, so a client never has to guess, but the client must apply them, block IPv6 (the tunnel carries IPv4
   today) and offer a kill switch. Every WAVEX Connect app must do all three; the Linux command-line client applies
   DNS through systemd-resolved with `-route-all` and does not do the other two yet.
-- **Handshake replay across a node restart.** Like WireGuard, a node keeps the last timestamp per device in memory.
-  After a restart, a recorded init could be replayed once; the attacker still can't complete the handshake or
-  read anything, and the device's current session is untouched.
+- **Key erasure in memory.** Session keys are dropped the moment a session ends and never live longer than 3
+  minutes, but Go cannot guarantee that the memory holding them is overwritten at once (the garbage collector
+  reuses it later). An attacker who can read the server's memory sees the keys of current sessions anyway.
 
 ## Comparison
 
@@ -394,8 +398,8 @@ rejected cleanly rather than misread.
 
 | Message | Direction | Layout | Size |
 |---|---|---|---|
-| Init (1) | device → node | `type ‖ 1 ‖ 00 ‖ sender(4) ‖ Noise(e, es, s, ss){ timestamp(12) ‖ ML-KEM key(1184) } ‖ mac1(16) ‖ mac2(16)` | 1,332 B |
-| Response (2) | node → device | `type ‖ 1 ‖ 00 ‖ sender(4) ‖ receiver(4) ‖ ML-KEM ciphertext(1088) ‖ Noise(e, ee, se, psk){ tunnel IPv4(4) ‖ DNS IPv4 × 0–4 } ‖ mac1 ‖ mac2` | 1,184 B + 4 per DNS server |
+| Init (1) | device → node | `type ‖ 1 ‖ 00 ‖ sender(4) ‖ Noise(e, es, s, ss){ timestamp(12) ‖ ML-KEM key(1184) ‖ options } ‖ mac1(16) ‖ mac2(16)` | 1,332 B |
+| Response (2) | node → device | `type ‖ 1 ‖ 00 ‖ sender(4) ‖ receiver(4) ‖ ML-KEM ciphertext(1088) ‖ Noise(e, ee, se, psk){ options } ‖ mac1 ‖ mac2` | 1,186 B + 6 per IPv4 DNS server |
 | Cookie (4) | node → device | `type ‖ 1 ‖ 00 ‖ receiver(4) ‖ nonce(24) ‖ XChaCha20-Poly1305(cookie(16))`, AD = the init's mac1 | 64 B |
 | Data (3) | both | `type ‖ 1 ‖ 00 ‖ receiver(4) ‖ counter(8) ‖ ChaCha20-Poly1305(IP packet)`, header as AD | packet + 32 B |
 
@@ -403,7 +407,9 @@ rejected cleanly rather than misread.
 |---|---|
 | Noise protocol name | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` |
 | Prologue | `WAVEX v1` |
-| PSK derivation | `HKDF-SHA256(ML-KEM secret, info="wavex v1 mlkem psk")`, 32 bytes |
+| PSK derivation | `HKDF-SHA256(ikm = ML-KEM secret, salt = SHA-256(encapsulation key ‖ ciphertext), info = "wavex v1 mlkem psk")`, 32 bytes |
+| Options | `type(1) ‖ length(1) ‖ value`, at most 512 bytes; unknown types are skipped. 1 = tunnel IPv4 (4), 2 = tunnel IPv6 (16), 3 = DNS server (4 or 16, at most 4) |
+| Clock tolerance | an init timestamp may be at most 3 minutes ahead of the node's clock |
 | mac1 key | `BLAKE2s("mac1----" ‖ receiver public key)` |
 | MACs | keyed BLAKE2s-128 |
 | Replay window | 2,048 packets |

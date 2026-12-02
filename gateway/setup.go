@@ -171,6 +171,7 @@ RestartSec=5
 LimitNOFILE=65536
 # Sandbox: it only needs to run the tunnel, read its key and device list, and write /run/wavex.
 RuntimeDirectory=wavex
+StateDirectory=wavex
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 ProtectSystem=full
@@ -451,6 +452,7 @@ func uninstall(purge bool) {
 	_ = run1("systemctl", "daemon-reload")
 	if purge {
 		_ = os.RemoveAll(etcDir)
+		_ = os.RemoveAll("/var/lib/wavex") // handshake timestamps
 	}
 }
 

@@ -111,6 +111,7 @@ type client struct {
 	// an unanswered probe means the session is gone (say, the node restarted), and we reconnect at once.
 	unanswered, probe atomic.Int64
 	reconnecting      atomic.Bool
+	downSince         atomic.Int64 // when the node stopped answering (unix ns; 0 = it answers)
 }
 
 // probeAfter: silence this long starts a keepalive probe; the same again without an answer means dead.
@@ -118,6 +119,9 @@ type client struct {
 const (
 	probeAfter = 3 * time.Second
 	retryEvery = 5 * time.Second
+	// maxRetry: a node silent for long (down, or this device was removed from it, which it never says) gets a
+	// handshake at most this often, so a removed device doesn't keep costing the server work.
+	maxRetry = 2 * time.Minute
 )
 
 // send writes a data packet to the node and starts the "no answer yet" clock if it isn't running.
@@ -129,6 +133,7 @@ func (c *client) send(pkt []byte) {
 
 // answered: the node sent something valid, so the session is alive.
 func (c *client) answered() {
+	c.downSince.Store(0)
 	c.unanswered.Store(0)
 	c.probe.Store(0)
 	if c.reconnecting.Swap(false) {
@@ -394,6 +399,7 @@ func (c *client) freshCookie() []byte {
 // just restarted isn't flooded by every device at once.
 func (c *client) maintain() {
 	var lastInit, lastKeepalive time.Time
+	warned := false
 	for now := range time.Tick(time.Second) {
 		c.mu.Lock()
 		s := c.sess
@@ -408,12 +414,24 @@ func (c *client) maintain() {
 			} else if now.Sub(time.Unix(0, probe)) >= probeAfter {
 				dead = true // and again until the node answers a handshake
 				if !c.reconnecting.Swap(true) {
+					c.downSince.Store(now.UnixNano())
 					log.Printf("the node stopped answering: reconnecting")
 				}
 			}
 		}
 		if s == nil || s.NeedsRekey(now) || dead {
-			if now.Sub(lastInit) < retryEvery {
+			wait := retryEvery
+			if down := c.downSince.Load(); down != 0 {
+				outage := now.Sub(time.Unix(0, down))
+				wait = min(max(retryEvery, outage/4), maxRetry) // back off as the outage grows
+				if outage >= time.Minute && !warned {
+					warned = true
+					log.Printf("still no answer after %s: the node may be down, or this device was removed from it; retrying less often", outage.Round(time.Second))
+				}
+			} else {
+				warned = false
+			}
+			if now.Sub(lastInit) < wait {
 				continue
 			}
 			lastInit = now

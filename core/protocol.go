@@ -5,12 +5,14 @@
 //	Handshake: Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s, hybrid with ML-KEM-768 (FIPS 203).
 //	Every message starts [type][version=1][0 0]: a receiver drops any other version or non-zero reserved bytes, so
 //	a future version is rejected cleanly instead of misread.
-//	  init     client → server   [type=1][1 0 0][sender u32] noise(e, es, s, ss){ timestamp(12) | mlkem encapsulation key(1184) } mac1 mac2
-//	  response server → client   [type=2][1 0 0][sender u32][receiver u32] mlkem ciphertext(1088) noise(e, ee, se, psk){ tunnel IPv4(4) | DNS IPv4 × 0–4 } mac1 mac2
+//	  init     client → server   [type=1][1 0 0][sender u32] noise(e, es, s, ss){ timestamp(12) | mlkem encapsulation key(1184) | options } mac1 mac2
+//	  response server → client   [type=2][1 0 0][sender u32][receiver u32] mlkem ciphertext(1088) noise(e, ee, se, psk){ options } mac1 mac2
+//	  options: type(1) len(1) value: tunnel IPv4, tunnel IPv6, DNS servers (options.go); unknown types are skipped
 //	  cookie   server → client   [type=4][1 0 0][receiver u32] nonce(24) xchacha20poly1305(cookie(16)), AD = the init's mac1
 //	  mac1/mac2/cookies are WireGuard's DoS defence (see macs.go). The server switches to new keys only after the
 //	  client's first data packet under them (key confirmation); the client sends a keepalive right after a handshake.
-//	  The Noise PSK is HKDF(ML-KEM shared secret), so session keys need both X25519 and ML-KEM to be broken.
+//	  The Noise PSK is HKDF(ML-KEM shared secret, salt = SHA-256(encapsulation key | ciphertext)): session keys
+//	  need both X25519 and ML-KEM to be broken, and the PSK belongs to exactly this KEM exchange.
 //	  The client's ML-KEM key travels encrypted (msg 1); the ciphertext is public by design.
 //	Data:      [type=3][1 0 0][receiver u32][counter u64] ChaCha20-Poly1305(IP packet), header as AD.
 //	           Out-of-order delivery is fine; a sliding window rejects replays. Empty payload = keepalive.
@@ -71,6 +73,7 @@ var (
 	ErrBadTunnelIP  = errors.New("wavex: invalid tunnel address in response")
 	ErrNonceExhaust = errors.New("wavex: nonce space exhausted, rekey required")
 	ErrMAC          = errors.New("wavex: handshake MAC is wrong")
+	ErrClockAhead   = errors.New("wavex: the device's clock is ahead of the server's by more than MaxClockAhead")
 )
 
 // PacketType reports a datagram's message type, or 0 when it isn't a WAVEX v1 message (too short, another

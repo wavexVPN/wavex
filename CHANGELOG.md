@@ -17,5 +17,14 @@ First public version of WAVEX.
 - Devices can't reach the cloud metadata service or, unless `setup -allow-lan`, the private networks behind the
   server. A device list that gives two devices one address, or an address outside the tunnel network, is refused.
 - `wavex-gateway uninstall`; `debug on` survives restarts and reboots until it expires.
+- **Protocol hardening before 1.0** (wire format):
+  - the ML-KEM encapsulation key and ciphertext are bound into the PSK;
+  - handshake payloads carry typed options that receivers skip when unknown, so IPv6 and later features need no
+    new version;
+  - a timestamp more than 3 minutes ahead of the server is refused, so a wrong device clock can't lock the device
+    out later;
+  - handshake timestamps are kept across server restarts (`/var/lib/wavex`), closing the one replay after a restart.
+- The client backs off (up to every 2 minutes) when the server stops answering for long, as it does for a device
+  that was removed, and says so in its log.
 - Repository laid out by component: `core/`, `gateway/`, `cli/`, `tools/`. The SDK and the apps have their own
   repositories.
