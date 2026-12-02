@@ -30,6 +30,7 @@ jobs:
             done
           done
           cp install.sh dist/
+          for arch in amd64 arm64; do sh packaging/deb/build.sh "$GITHUB_REF_NAME" $arch dist dist; done
       - name: SBOM
         uses: anchore/sbom-action@v0
         with:

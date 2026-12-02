@@ -66,7 +66,7 @@ func TestNextFreeStopsBeforeBroadcast(t *testing.T) {
 }
 
 func TestNATRulesAreIdempotent(t *testing.T) {
-	u := natUnitContent("eth0")
+	u := natUnitContent("eth0", false)
 	for _, want := range []string{
 		"iptables -t nat -C POSTROUTING -s 10.69.0.0/16 -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING",
 		"iptables -C FORWARD -s 10.69.0.0/16 -j ACCEPT 2>/dev/null || iptables -I FORWARD -s 10.69.0.0/16 -j ACCEPT",
@@ -76,7 +76,30 @@ func TestNATRulesAreIdempotent(t *testing.T) {
 			t.Errorf("missing %q", want)
 		}
 	}
+	// DROPs come after the ACCEPT in the script, so -I puts them above it
+	if strings.Index(u, "-I FORWARD -s 10.69.0.0/16 -d 169.254.0.0/16 -j DROP") < strings.Index(u, "-I FORWARD -s 10.69.0.0/16 -j ACCEPT") {
+		t.Error("metadata DROP would end up below the ACCEPT")
+	}
+	if !strings.Contains(u, "-d 192.168.0.0/16 -j DROP") || strings.Contains(natUnitContent("eth0", true), "192.168.0.0/16") {
+		t.Error("private networks: blocked by default, allowed with -allow-lan")
+	}
+	if !strings.Contains(natUnitContent("eth0", true), "169.254.0.0/16 -j DROP") {
+		t.Error("metadata must stay blocked with -allow-lan")
+	}
 	if strings.Contains(u, "%!") {
 		t.Error("formatting error in the unit")
+	}
+}
+
+func TestUsableTunnelIP(t *testing.T) {
+	s := &server{pool: netip.MustParsePrefix("10.69.0.0/16"), self: netip.MustParseAddr("10.69.0.1")}
+	for ip, want := range map[string]bool{
+		"10.69.0.2": true, "10.69.255.254": true,
+		"10.69.0.1": false, "10.69.0.0": false, "10.69.255.255": false, // the node, network, broadcast
+		"10.70.0.2": false, "192.168.1.2": false, "::1": false,
+	} {
+		if got := s.usableTunnelIP(netip.MustParseAddr(ip)); got != want {
+			t.Errorf("%s: got %v", ip, got)
+		}
 	}
 }

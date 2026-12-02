@@ -38,7 +38,7 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
-	case "version", "-v", "--version":
+	case "version", "-v", "-V", "--version":
 		fmt.Println("wavex", version)
 	case "genkey":
 		fs := flag.NewFlagSet("genkey", flag.ExitOnError)
@@ -51,7 +51,7 @@ func main() {
 		fmt.Println(core.EncodeKey(kp.Public))
 	case "up":
 		fs := flag.NewFlagSet("up", flag.ExitOnError)
-		cfg := fs.String("config", "", "device file from `wavex-gateway add` (key, server and server key in one)")
+		cfg := fs.String("config", "", "device file NAME.wavex from wavex-gateway add (key, server and server key in one)")
 		key := fs.String("key", "wavex.key", "private key file")
 		srv := fs.String("server", "", "node address host:port")
 		srvKey := fs.String("server-key", "", "node public key (base64)")
@@ -81,19 +81,44 @@ type client struct {
 	cookieAt time.Time
 	dns      []netip.Addr // resolvers the node pushed in the handshake
 
+	// srv is the node. conn is not connected to it: each packet leaves from whatever address this machine has now,
+	// so moving between networks (Wi-Fi to mobile data) keeps the tunnel, and the node follows the new address.
+	srv *net.UDPAddr
+
 	// unanswered: when we first sent something the node hasn't answered yet (unix ns; 0 = all answered).
-	// The node answers even keepalives, so silence past deadTimeout means the session is gone (say, the node
-	// restarted) and we reconnect at once instead of at the next rekey.
-	unanswered atomic.Int64
+	// probe: when we then sent a keepalive to check (0 = not yet). Silence alone proves nothing (the node rightly
+	// drops some packets, such as IPv6 or traffic to blocked addresses), but the node answers every keepalive:
+	// an unanswered probe means the session is gone (say, the node restarted), and we reconnect at once.
+	unanswered, probe atomic.Int64
+	reconnecting      atomic.Bool
 }
 
-const deadTimeout = 10 * time.Second
+// probeAfter: silence this long starts a keepalive probe; the same again without an answer means dead.
+// retryEvery: how often a handshake is sent while (re)connecting.
+const (
+	probeAfter = 3 * time.Second
+	retryEvery = 5 * time.Second
+)
 
 // send writes a data packet to the node and starts the "no answer yet" clock if it isn't running.
 func (c *client) send(pkt []byte) {
-	if _, err := c.conn.Write(pkt); err == nil {
+	if _, err := c.conn.WriteToUDP(pkt, c.srv); err == nil {
 		c.unanswered.CompareAndSwap(0, time.Now().UnixNano())
 	}
+}
+
+// answered: the node sent something valid, so the session is alive.
+func (c *client) answered() {
+	c.unanswered.Store(0)
+	c.probe.Store(0)
+	if c.reconnecting.Swap(false) {
+		log.Printf("reconnected")
+	}
+}
+
+func (c *client) fromNode(a net.Addr) bool {
+	u, ok := a.(*net.UDPAddr)
+	return ok && u.Port == c.srv.Port && u.IP.Equal(c.srv.IP)
 }
 
 var version = "dev" // set at release: -ldflags "-X main.version=v1.0.0"
@@ -143,11 +168,15 @@ func up(kp core.KeyPair, server, serverKey, ifname string, routeAll bool) error 
 	if err != nil {
 		return err
 	}
-	conn, err := net.DialUDP("udp", nil, ra)
+	network := "udp4"
+	if ra.IP.To4() == nil {
+		network = "udp6"
+	}
+	conn, err := net.ListenUDP(network, nil)
 	if err != nil {
 		return err
 	}
-	c := &client{kp: kp, srvPub: pub, conn: conn}
+	c := &client{kp: kp, srvPub: pub, conn: conn, srv: ra}
 
 	ip, err := c.connect()
 	if err != nil {
@@ -211,7 +240,9 @@ func up(kp core.KeyPair, server, serverKey, ifname string, routeAll bool) error 
 			return err
 		}
 		for i := range msgs[:n] {
-			c.packet(dev, msgs[i].Buffers[0][:msgs[i].N])
+			if c.fromNode(msgs[i].Addr) {
+				c.packet(dev, msgs[i].Buffers[0][:msgs[i].N])
+			}
 		}
 	}
 }
@@ -230,7 +261,7 @@ func (c *client) packet(dev *os.File, pkt []byte) {
 			return
 		}
 		if plain, err := s.OpenInPlace(pkt, time.Now()); err == nil {
-			c.unanswered.Store(0)
+			c.answered()
 			if len(plain) > 0 {
 				_, _ = dev.Write(plain)
 			}
@@ -246,9 +277,15 @@ func (c *client) connect() (ip interface{ String() string }, err error) {
 		if err != nil {
 			return nil, err
 		}
-		_, _ = c.conn.Write(init)
+		_, _ = c.conn.WriteToUDP(init, c.srv)
 		_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		n, err := c.conn.Read(buf)
+		var n int
+		for {
+			var from *net.UDPAddr
+			if n, from, err = c.conn.ReadFromUDP(buf); err != nil || c.fromNode(from) {
+				break
+			}
+		}
 		_ = c.conn.SetReadDeadline(time.Time{})
 		if err != nil {
 			log.Printf("handshake attempt %d: %v", attempt, err)
@@ -295,7 +332,7 @@ func (c *client) finish(pkt []byte) {
 
 // confirm sends a keepalive under new keys at once: the server switches to them only after it hears one.
 func (c *client) confirm(s *core.Session) {
-	c.unanswered.Store(0) // a fresh session: its clock starts with this keepalive
+	c.answered() // a fresh session: its clock starts with this keepalive
 	if out, err := s.Seal(nil, time.Now()); err == nil {
 		c.send(out)
 	}
@@ -320,7 +357,7 @@ func (c *client) takeCookie(pkt []byte) {
 	c.mu.Lock()
 	c.cookie, c.cookieAt, c.pending = cookie, time.Now(), next
 	c.mu.Unlock()
-	_, _ = c.conn.Write(init)
+	_, _ = c.conn.WriteToUDP(init, c.srv)
 }
 
 func (c *client) freshCookie() []byte {
@@ -332,30 +369,48 @@ func (c *client) freshCookie() []byte {
 	return nil
 }
 
-// maintain rekeys before RekeyAfter and sends keepalives so NAT mappings stay open.
+// maintain rekeys before RekeyAfter, sends keepalives so NAT mappings stay open, and notices within seconds when
+// the node stops answering. It looks every second, but sends a handshake at most every retryEvery, so a node that
+// just restarted isn't flooded by every device at once.
 func (c *client) maintain() {
-	for range time.Tick(5 * time.Second) {
-		now := time.Now()
+	var lastInit, lastKeepalive time.Time
+	for now := range time.Tick(time.Second) {
 		c.mu.Lock()
 		s := c.sess
 		c.mu.Unlock()
-		first := c.unanswered.Load()
-		dead := s != nil && first != 0 && now.Sub(time.Unix(0, first)) > deadTimeout
-		if dead {
-			log.Printf("no answer from the node for %s: reconnecting", deadTimeout)
+		dead := false
+		if first := c.unanswered.Load(); s != nil && first != 0 && now.Sub(time.Unix(0, first)) >= probeAfter {
+			if probe := c.probe.Load(); probe == 0 {
+				if ka, err := s.Seal(nil, now); err == nil { // the node answers every keepalive
+					_, _ = c.conn.WriteToUDP(ka, c.srv)
+					c.probe.Store(now.UnixNano())
+				}
+			} else if now.Sub(time.Unix(0, probe)) >= probeAfter {
+				dead = true // and again until the node answers a handshake
+				if !c.reconnecting.Swap(true) {
+					log.Printf("the node stopped answering: reconnecting")
+				}
+			}
 		}
 		if s == nil || s.NeedsRekey(now) || dead {
+			if now.Sub(lastInit) < retryEvery {
+				continue
+			}
+			lastInit = now
 			init, hs, err := core.NewInitWithCookie(c.kp, c.srvPub[:], index(), now, c.freshCookie())
 			if err == nil {
 				c.mu.Lock()
 				c.pending = hs
 				c.mu.Unlock()
-				_, _ = c.conn.Write(init)
+				_, _ = c.conn.WriteToUDP(init, c.srv)
 			}
 			continue
 		}
-		if out, err := s.Seal(nil, now); err == nil && now.Sub(s.Created)%core.KeepaliveEvery < 5*time.Second {
-			c.send(out)
+		if now.Sub(lastKeepalive) >= core.KeepaliveEvery {
+			if out, err := s.Seal(nil, now); err == nil {
+				c.send(out)
+				lastKeepalive = now
+			}
 		}
 	}
 }

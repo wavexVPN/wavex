@@ -43,24 +43,23 @@ type LogState struct {
 }
 
 func (l *logSwitches) load(path string) {
-	var doc struct {
-		Server     bool `json:"server"`
-		Handshakes bool `json:"handshakes"`
-	}
+	var doc loggingFile
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &doc) // a broken file means off, the safe default
 	}
 	l.mu.Lock()
-	l.fileServer, l.fileHS = doc.Server, doc.Handshakes
+	l.fileServer, l.fileHS, l.debugUntil = doc.Server, doc.Handshakes, doc.DebugUntil
 	l.applyLocked()
 	l.mu.Unlock()
 }
 
-func (l *logSwitches) setDebug(until time.Time) {
-	l.mu.Lock()
-	l.debugUntil = until
-	l.applyLocked()
-	l.mu.Unlock()
+// loggingFile is /etc/wavex/logging.json: the two switches, and debug_until, written by `wavex-gateway debug on`
+// (the service can't write /etc, so the command does) so debug logging outlives restarts and reboots until it
+// expires.
+type loggingFile struct {
+	Server     bool      `json:"server"`
+	Handshakes bool      `json:"handshakes"`
+	DebugUntil time.Time `json:"debug_until,omitzero"`
 }
 
 func (l *logSwitches) applyLocked() {
@@ -110,9 +109,7 @@ func (l *logSwitches) handshake(format string, args ...any) {
 // ── control socket ─────────────────────────────────────────────────────────────────────────────────────
 
 type controlRequest struct {
-	Cmd     string `json:"cmd"` // status | users | debug | reload
-	On      bool   `json:"on,omitempty"`
-	Minutes int    `json:"minutes,omitempty"`
+	Cmd string `json:"cmd"` // status | users | debug | reload
 }
 
 type controlReply struct {
@@ -192,18 +189,12 @@ func (s *server) answer(c net.Conn) {
 		rep.Status = &st
 	case "users":
 		rep.Users = s.users()
-	case "debug":
-		if req.On {
-			mins := req.Minutes
-			if mins <= 0 || mins > 24*60 {
-				mins = 60
-			}
-			s.logs.setDebug(time.Now().Add(time.Duration(mins) * time.Minute))
-			log.Printf("debug logging on for %d min (wavex debug)", mins)
-		} else {
-			s.logs.setDebug(time.Time{})
-		}
+	case "debug": // logging.json changed: apply it now rather than at the next 10 s poll
+		s.logs.load(s.cfg.logging)
 		st := s.logs.state()
+		if !st.DebugUntil.IsZero() {
+			log.Printf("debug logging on until %s (wavex-gateway debug)", st.DebugUntil.Format("15:04"))
+		}
 		rep.Logging = &st
 	case "reload": // wavex-gateway add/remove: the change applies now, not at the next 10 s poll
 		if err := s.loadPeers(s.cfg.peers); err != nil {

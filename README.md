@@ -37,15 +37,23 @@ Where it is going, and in what order: [ROADMAP.md](ROADMAP.md).
 
 ## Run your own server
 
-On any Linux server with systemd (Ubuntu, Debian, Fedora, …), as root:
+On **Debian or Ubuntu**, install the package from the [latest release](https://github.com/wavexVPN/wavex/releases/latest)
+and set the server up:
+
+```sh
+sudo apt install ./wavex-gateway_*_amd64.deb      # arm64 too; apt brings iptables and iproute2
+sudo wavex-gateway setup                          # or: setup -endpoint vpn.example.com -port 443
+```
+
+On **any other Linux with systemd**, one line does both:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wavexVPN/wavex/main/install.sh | sudo sh
 ```
 
-It downloads `wavex-gateway` from the latest release, checks its checksum, and sets the server up: the service, the
-node key, NAT to the internet and the UDP port (51900; open it in your cloud firewall too). Options go after `--`,
-for example `| sudo sh -s -- -endpoint vpn.example.com -port 443`.
+`setup` creates the node key, starts the service, sets up NAT to the internet and opens the UDP port (51900; open it
+in your cloud firewall too). Devices get the internet, not your network: they can't reach each other, the private
+networks behind the server (unless `setup -allow-lan`) or the cloud metadata service.
 
 ```sh
 sudo wavex-gateway add phone          # allow a device; writes phone.wavex (its key, the server and the server key)
@@ -56,6 +64,10 @@ sudo wavex-gateway status             # the server at a glance;  users, monitor,
 
 `phone.wavex` holds the device's private key: move it to the device and delete it from the server. A device can
 also make its own key (`wavex genkey`) and you add only its public key: `wavex-gateway add phone -key PUBLICKEY`.
+On Debian or Ubuntu devices, `sudo apt install ./wavex_*_amd64.deb` installs the `wavex` command.
+
+`sudo apt remove wavex-gateway` stops the server and removes its firewall rules but keeps the node key and devices;
+`apt purge` deletes those too. Without the package: `sudo wavex-gateway uninstall [-purge]`.
 
 ---
 
@@ -289,6 +301,7 @@ Being precise about the limits is part of being secure:
 ```text
 wavex-gateway setup [-endpoint HOST] [-port N]   make this machine a WAVEX server (safe to run again)
 wavex-gateway add NAME | remove NAME | list      the devices allowed to connect
+wavex-gateway uninstall [-purge]                 stop and remove the server (-purge: the key and devices too)
 wavex-gateway status                 the service, the node and its traffic at a glance
 wavex-gateway users                  connected devices: tunnel IP, real address, since, last seen, traffic
 wavex-gateway monitor                live view, refreshed every second, busiest devices first (Ctrl+C to leave)
@@ -301,7 +314,8 @@ wavex-gateway debug off | debug      switch debug logging off, or show what is l
 **Logging is off by default.** Two switches decide what the server writes: *server events* (peer list changes,
 sessions ending) and *handshakes* (one line per handshake with the device key, tunnel IP, real address and how long
 it took). They come from `/etc/wavex/logging.json` (`{"server":true,"handshakes":false}`), or from `wavex-gateway debug on`,
-which turns both on for a limited time (at most 24 hours) and then switches itself off. `wavex-gateway users` shows
+which turns both on for a limited time (at most 24 hours, kept across restarts and reboots) and then switches
+itself off. `wavex-gateway users` shows
 devices' real addresses live, from memory; nothing is written unless a switch is on.
 
 ## Scale: 2,000 devices on one node

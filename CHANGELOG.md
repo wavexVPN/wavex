@@ -10,6 +10,12 @@ First public version of WAVEX.
   sandbox, logging off by default with timed debug logging.
 - **Run your own server**: `install.sh`, `wavex-gateway setup`, and `add` / `remove` / `list` for devices, with
   device files for the client.
-- **WAVEX CLI** for Linux: `wavex up -config NAME.wavex`.
+- **WAVEX CLI** for Linux: `wavex up -config NAME.wavex`. Follows the device to a new network address without a
+  new handshake, and notices within seconds when the server stops answering (5-9 s back after a server restart).
+- **Debian and Ubuntu packages**: `wavex-gateway` and `wavex`, for amd64 and arm64. Upgrades restart the server;
+  `apt remove` takes the server down cleanly, `apt purge` also deletes its key and devices.
+- Devices can't reach the cloud metadata service or, unless `setup -allow-lan`, the private networks behind the
+  server. A device list that gives two devices one address, or an address outside the tunnel network, is refused.
+- `wavex-gateway uninstall`; `debug on` survives restarts and reboots until it expires.
 - Repository laid out by component: `core/`, `gateway/`, `cli/`, `tools/`. The SDK and the apps have their own
   repositories.

@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ const (
 	peersFile   = etcDir + "/peers.json"
 	setupFile   = etcDir + "/gateway.json" // what `add` needs to write device files: the public endpoint
 	installBin  = "/usr/local/bin/wavex-gateway"
+	packagedBin = "/usr/bin/wavex-gateway"
 	gatewayUnit = "/etc/systemd/system/wavex-gateway.service"
 	natUnit     = "/etc/systemd/system/wavex-nat.service"
 	tunnelNet   = "10.69.0.0/16" // the node is .1; devices get the next free address
@@ -63,13 +65,14 @@ func setupCmd(args []string) {
 	endpoint := fs.String("endpoint", "", "public address devices connect to, host or host:port (default: this server's public IP)")
 	port := fs.Int("port", 51900, "UDP port")
 	dns := fs.String("dns", "1.1.1.1,9.9.9.9", "DNS servers sent to devices (IPv4, comma-separated)")
+	allowLAN := fs.Bool("allow-lan", false, "let devices reach private networks behind this server (10/8, 172.16/12, 192.168/16, 100.64/10)")
 	_ = fs.Parse(args)
-	if err := setup(*endpoint, *port, *dns); err != nil {
+	if err := setup(*endpoint, *port, *dns, *allowLAN); err != nil {
 		fail(err)
 	}
 }
 
-func setup(endpoint string, port int, dns string) error {
+func setup(endpoint string, port int, dns string, allowLAN bool) error {
 	if os.Geteuid() != 0 {
 		return errors.New("setup must run as root (sudo wavex-gateway setup)")
 	}
@@ -81,7 +84,8 @@ func setup(endpoint string, port int, dns string) error {
 	if _, err := parseDNS(dns); err != nil {
 		return err
 	}
-	if err := installSelf(); err != nil {
+	bin, err := installSelf()
+	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(etcDir, 0o700); err != nil {
@@ -112,13 +116,14 @@ func setup(endpoint string, port int, dns string) error {
 	if err := os.WriteFile("/etc/sysctl.d/90-wavex.conf", []byte("net.ipv4.ip_forward=1\n"), 0o644); err != nil {
 		return err
 	}
-	if err := run1("sysctl", "-qw", "net.ipv4.ip_forward=1"); err != nil {
+	// now, without the sysctl command (minimal Debian has none); the file above applies it at every boot
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644); err != nil {
+		return fmt.Errorf("enable IP forwarding: %w", err)
+	}
+	if err := os.WriteFile(natUnit, []byte(natUnitContent(defaultInterface(), allowLAN)), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(natUnit, []byte(natUnitContent(defaultInterface())), 0o644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(gatewayUnit, []byte(gatewayUnitContent(port, dns)), 0o644); err != nil {
+	if err := os.WriteFile(gatewayUnit, []byte(gatewayUnitContent(bin, port, dns)), 0o644); err != nil {
 		return err
 	}
 	if out, err := exec.Command("ufw", "status").Output(); err == nil && strings.Contains(string(out), "Status: active") {
@@ -153,14 +158,14 @@ func setup(endpoint string, port int, dns string) error {
 	return nil
 }
 
-func gatewayUnitContent(port int, dns string) string {
+func gatewayUnitContent(bin string, port int, dns string) string {
 	return `[Unit]
 Description=WAVEX gateway
 After=network-online.target wavex-nat.service
 Wants=network-online.target
 
 [Service]
-ExecStart=` + installBin + ` run -key ` + serverKey + ` -peers ` + peersFile + ` -listen :` + fmt.Sprint(port) + ` -dns ` + dns + `
+ExecStart=` + bin + ` run -key ` + serverKey + ` -peers ` + peersFile + ` -listen :` + fmt.Sprint(port) + ` -dns ` + dns + `
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
@@ -184,13 +189,24 @@ WantedBy=multi-user.target
 // natUnitContent: devices reach the internet through this server (masquerade), TCP MSS is clamped so TCP doesn't
 // stall on low-MTU paths, and the forwarding rules go first so a host firewall's DROP policy (Docker, ufw) can't
 // swallow tunnel traffic. Each rule is checked before it's added, so restarting the unit never duplicates one.
-func natUnitContent(iface string) string {
+//
+// Devices never reach link-local addresses (169.254.0.0/16: the cloud metadata service, which can hand out the
+// server's credentials) and, unless allowLAN, not the private networks behind the server either: a device gets the
+// internet, not the operator's LAN. The DROPs are inserted last, so they sit above the ACCEPT.
+func natUnitContent(iface string, allowLAN bool) string {
 	rules := []string{
 		"-t nat %s POSTROUTING -s " + tunnelNet + " -o " + iface + " -j MASQUERADE",
 		"%s FORWARD -s " + tunnelNet + " -j ACCEPT",
 		"%s FORWARD -d " + tunnelNet + " -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
 		"-t mangle %s FORWARD -s " + tunnelNet + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
 		"-t mangle %s FORWARD -d " + tunnelNet + " -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+	}
+	blocked := []string{"169.254.0.0/16"}
+	if !allowLAN {
+		blocked = append(blocked, "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+	}
+	for _, n := range blocked {
+		rules = append(rules, "%s FORWARD -s "+tunnelNet+" -d "+n+" -j DROP")
 	}
 	var up, down []string
 	for _, r := range rules {
@@ -391,17 +407,51 @@ func run1(name string, args ...string) error {
 	return nil
 }
 
-// installSelf copies this binary to /usr/local/bin, where the service runs it from.
-func installSelf() error {
+// installSelf returns the path the service runs. A packaged binary (/usr/bin, kept current by apt) runs where it
+// is; any other copy, such as one install.sh downloaded, is copied to /usr/local/bin first.
+func installSelf() (string, error) {
 	self, err := os.Executable()
-	if err != nil || self == installBin {
-		return err
+	if err != nil {
+		return "", err
+	}
+	if self, err = filepath.EvalSymlinks(self); err != nil {
+		return "", err
+	}
+	if self == packagedBin || self == installBin {
+		return self, nil
 	}
 	b, err := os.ReadFile(self)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return writeFileAtomic(installBin, b, 0o755)
+	return installBin, writeFileAtomic(installBin, b, 0o755)
+}
+
+func uninstallCmd(args []string) {
+	fs := flag.NewFlagSet("uninstall", flag.ExitOnError)
+	purge := fs.Bool("purge", false, "also delete /etc/wavex: the node key and the device list (devices can't connect again)")
+	_ = fs.Parse(args)
+	if os.Geteuid() != 0 {
+		fail(errors.New("uninstall must run as root"))
+	}
+	uninstall(*purge)
+	fmt.Println("WAVEX gateway removed.")
+	if !*purge {
+		fmt.Println("Kept " + etcDir + " (node key and devices); wavex-gateway uninstall -purge deletes it too.")
+	}
+}
+
+// uninstall stops the service and removes what setup added; stopping wavex-nat takes its firewall rules with it.
+// IP forwarding stays on until the next reboot, since other software may rely on it.
+func uninstall(purge bool) {
+	_ = run1("systemctl", "disable", "--now", "wavex-gateway", "wavex-nat")
+	for _, f := range []string{gatewayUnit, natUnit, "/etc/sysctl.d/90-wavex.conf", installBin} {
+		_ = os.Remove(f) // installBin only exists for script installs; apt removes its own binary
+	}
+	_ = run1("systemctl", "daemon-reload")
+	if purge {
+		_ = os.RemoveAll(etcDir)
+	}
 }
 
 func defaultInterface() string {

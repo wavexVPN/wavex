@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+  if [ -f /etc/wavex/gateway.json ]; then
+    # An upgrade of a server that is already set up. A server first installed with install.sh runs its own copy
+    # from /usr/local/bin: point it at this package's binary so apt upgrades take effect.
+    if grep -q '^ExecStart=/usr/local/bin/wavex-gateway ' /etc/systemd/system/wavex-gateway.service 2>/dev/null; then
+      sed -i 's|^ExecStart=/usr/local/bin/wavex-gateway |ExecStart=/usr/bin/wavex-gateway |' /etc/systemd/system/wavex-gateway.service
+      rm -f /usr/local/bin/wavex-gateway
+    fi
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || true
+      systemctl try-restart wavex-gateway.service || true
+    fi
+  else
+    echo "WAVEX gateway installed. Set it up with:  sudo wavex-gateway setup"
+  fi
+fi

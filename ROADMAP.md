@@ -24,6 +24,8 @@ we intend to build it in, and why. Status is kept honest: **done** means built a
 | Version byte in every message; other versions and reserved bits are rejected | done |
 | WAVEX Gateway: multi-core, 2,000 devices on one server at ~8% CPU, sandboxed service | done |
 | Anyone can run a server: one-line install, `setup`, `add` / `remove` / `list`, device files | done |
+| Debian and Ubuntu packages (`apt install`), clean remove and purge | done |
+| Devices kept off the server's LAN and the cloud metadata service | done |
 | Operator commands: status, users, monitor, logs, debug logging with automatic switch-off | done |
 | Apache-2.0 licence, CI (vet, race tests, fuzzing), release workflow with checksums | done |
 
@@ -61,7 +63,7 @@ In their own repositories: [wavex-sdk](https://github.com/wavexVPN/wavex-sdk) an
 | Batched sends (UDP GSO), offloads | Receiving is batched already; sending is the remaining gap to kernel speed. |
 | Per-device rate limits and fair sharing | One heavy user can't slow a server for everyone. |
 | Prometheus metrics, health endpoint | Network observability: throughput, sessions, handshakes, errors. |
-| Docker image, `.deb` / `.rpm` packages | Easier deployment than the install script on some systems. |
+| Docker image, `.rpm` packages, an APT repository | Debian and Ubuntu packages are done; a signed APT repository makes upgrades automatic. |
 | High availability: several gateways per network, client failover | Needs the client side from Phase 2. |
 | Persist handshake timestamps across restarts | Closes the one-time init replay after a restart (documented in the threat model). |
 

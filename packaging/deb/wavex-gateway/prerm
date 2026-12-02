@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+# Removing the package stops the server and removes what setup added (services, firewall rules). The node key and
+# the device list in /etc/wavex stay until the package is purged. Upgrades leave everything running.
+if [ "$1" = "remove" ]; then
+  /usr/bin/wavex-gateway uninstall >/dev/null 2>&1 || true
+fi

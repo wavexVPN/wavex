@@ -32,6 +32,7 @@ func usage() {
   add NAME [-key PUBKEY] [-o FILE]       allow a device; writes NAME.wavex for it to connect with
   remove NAME                            disconnect a device and revoke it
   list                                   devices allowed on this server
+  uninstall [-purge]                     stop and remove the server (-purge: also the key and devices)
 
   status                 the service, the node and its traffic at a glance
   users                  connected devices (tunnel IP, real address, traffic)
@@ -94,6 +95,7 @@ func cli(cmd string, args []string) bool {
 		}
 	case "debug":
 		dur := fs.Duration("for", time.Hour, "how long debug logging stays on (max 24h)")
+		logging := fs.String("logging", "/etc/wavex/logging.json", "log switches file the service reads")
 		if len(args) > 0 && (args[0] == "on" || args[0] == "off") {
 			_ = fs.Parse(args[1:])
 		} else {
@@ -102,10 +104,21 @@ func cli(cmd string, args []string) bool {
 		var rep controlReply
 		var err error
 		switch {
-		case len(args) > 0 && args[0] == "on":
-			rep, err = ask(*control, controlRequest{Cmd: "debug", On: true, Minutes: int(dur.Minutes())})
-		case len(args) > 0 && args[0] == "off":
-			rep, err = ask(*control, controlRequest{Cmd: "debug", On: false})
+		case len(args) > 0 && (args[0] == "on" || args[0] == "off"):
+			var f loggingFile
+			_ = readJSON(*logging, &f) // missing: both switches off
+			f.DebugUntil = time.Time{}
+			if args[0] == "on" {
+				f.DebugUntil = time.Now().Add(min(max(*dur, time.Minute), 24*time.Hour)).Truncate(time.Second)
+			}
+			if err := writeJSON(*logging, f); err != nil {
+				fail(err)
+			}
+			rep, err = ask(*control, controlRequest{Cmd: "debug"})
+			if err != nil { // not running: it reads the file when it starts
+				fmt.Printf("logging   debug %s (saved; applies when the service starts)\n", args[0])
+				return true
+			}
 		default:
 			var st controlReply
 			st, err = ask(*control, controlRequest{Cmd: "status"})
@@ -118,7 +131,7 @@ func cli(cmd string, args []string) bool {
 		}
 		fmt.Println("logging  ", describeLogs(*rep.Logging))
 		if rep.Logging.Handshakes {
-			fmt.Println("          follow it with: wavex logs -f")
+			fmt.Println("          follow it with: wavex-gateway logs -f")
 		}
 	case "setup":
 		setupCmd(args)
@@ -128,6 +141,8 @@ func cli(cmd string, args []string) bool {
 		removeCmd(args)
 	case "list", "ls":
 		listCmd(args)
+	case "uninstall":
+		uninstallCmd(args)
 	default:
 		return false
 	}

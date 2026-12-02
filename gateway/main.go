@@ -57,7 +57,7 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
-	case "version", "-v", "--version":
+	case "version", "-v", "-V", "--version":
 		fmt.Println("wavex-gateway", version)
 	case "genkey":
 		fs := flag.NewFlagSet("genkey", flag.ExitOnError)
@@ -276,13 +276,19 @@ func (s *server) loadPeers(path string) error {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	allowed, names := map[[32]byte]netip.Addr{}, map[[32]byte]string{}
+	taken := map[netip.Addr]bool{}
 	for _, p := range doc.Peers {
 		k, err := core.DecodeKey(p.PublicKey)
 		ip, perr := netip.ParseAddr(p.IP)
-		if err != nil || perr != nil || !ip.Is4() {
-			log.Printf("peers: skipping invalid entry %q / %q", p.PublicKey, p.IP)
+		if err != nil || perr != nil || !s.usableTunnelIP(ip) {
+			log.Printf("peers: skipping invalid entry %q / %q (the address must be a host address in %s)", p.PublicKey, p.IP, s.pool)
 			continue
 		}
+		if taken[ip] { // two devices on one address would receive each other's traffic
+			log.Printf("peers: skipping %q: %s is already given to another device", p.PublicKey, ip)
+			continue
+		}
+		taken[ip] = true
 		allowed[k], names[k] = ip, p.Name
 	}
 	s.mu.Lock()
@@ -297,6 +303,17 @@ func (s *server) loadPeers(path string) error {
 	s.mu.Unlock()
 	s.logs.server("peers: %d authorized, %d disconnected", len(allowed), dropped)
 	return nil
+}
+
+// usableTunnelIP: an IPv4 host address in the tunnel network that isn't the node's own, the network address or the
+// broadcast address.
+func (s *server) usableTunnelIP(ip netip.Addr) bool {
+	if !ip.Is4() || !s.pool.Contains(ip) || ip == s.self || ip == s.pool.Addr() {
+		return false
+	}
+	b, bits := ip.As4(), s.pool.Bits()
+	hostMask := uint32(1)<<(32-bits) - 1
+	return binary.BigEndian.Uint32(b[:])&hostMask != hostMask
 }
 
 // dropLocked forgets a peer: its sessions, its tunnel IP and its real address. O(1): a peer is reachable only
@@ -443,6 +460,11 @@ func (s *server) handshake(j handshakeJob) {
 		return
 	}
 	s.mu.Lock()
+	if ip, ok := s.allowed[res.Client]; !ok || ip != res.TunnelIP {
+		s.mu.Unlock() // revoked or moved while its handshake was being computed
+		s.hsRejected.Add(1)
+		return
+	}
 	p := s.byKey[res.Client]
 	if p == nil {
 		p = &peer{key: res.Client, ip: res.TunnelIP, since: j.at}
