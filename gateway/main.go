@@ -498,6 +498,14 @@ func (s *server) data(conn *net.UDPConn, dev *os.File, pkt []byte, from *net.UDP
 		}
 		return
 	}
+	if core.IsGoodbye(plain) { // the device disconnected: free its session now (it handshakes again to come back)
+		s.mu.Lock()
+		if s.byKey[p.key] == p {
+			s.dropLocked(p.key, p)
+		}
+		s.mu.Unlock()
+		return
+	}
 	if src, ok := ipSource(plain); !ok || (src != p.ip && (!p.ip6.IsValid() || src != p.ip6)) {
 		return // a client may only send as its own tunnel addresses
 	}
@@ -618,6 +626,10 @@ func (s *server) fromTun(dev *os.File) {
 	}
 }
 
+// liveWindow: a session counts as live while it was heard from this recently. An idle device sends a keepalive
+// every 25 s, so a quiet but connected one stays counted; one that vanished without a goodbye drops off in about a minute.
+const liveWindow = 2*core.KeepaliveEvery + 20*time.Second
+
 // housekeeping: reload peers and log switches, expire dead sessions, publish live counts for monitoring.
 func (s *server) housekeeping() {
 	_ = os.MkdirAll(dirOf(s.cfg.stats), 0o755)
@@ -644,7 +656,7 @@ func (s *server) housekeeping() {
 				expired++
 				continue
 			}
-			if cur != nil && now.Sub(cur.LastReceive()) < 3*time.Minute {
+			if cur != nil && now.Sub(cur.LastReceive()) < liveWindow {
 				live++
 			}
 		}

@@ -60,6 +60,14 @@ const (
 	prologue = "WAVEX v1"
 )
 
+// Goodbye is the payload of the data packet a device sends when it disconnects, so the gateway frees its session
+// at once instead of when it expires. It is authenticated like any data; gateways before v0.3 drop it (it isn't an
+// IP packet), so it's safe to send to every gateway.
+var Goodbye = []byte{0xFF}
+
+// IsGoodbye: this decrypted payload is a device's goodbye.
+func IsGoodbye(plain []byte) bool { return len(plain) == 1 && plain[0] == 0xFF }
+
 var (
 	ErrShort        = errors.New("wavex: packet too short")
 	ErrType         = errors.New("wavex: unexpected packet type")

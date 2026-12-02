@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Goodbye on disconnect**: a device that disconnects sends one authenticated packet, and the gateway frees its
+  session at once, so live counts drop straight away. Older gateways ignore it.
+- A device counts as live while heard from in the last 70 s (was 3 minutes): one that vanishes without a goodbye
+  drops off the count in about a minute. Idle devices keep sending keepalives every 25 s, so they stay counted.
+
 ## v0.2.0
 
 - **Licence: Business Source License 1.1** from this version ([LICENSE](LICENSE)). Free for your own use, your
