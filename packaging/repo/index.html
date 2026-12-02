@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WAVEX packages</title>
+<style>
+  :root { --bg: #fff; --fg: #1c1f24; --muted: #5d6573; --code: #f3f5f8; --line: #e3e7ee; --accent: #2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0f1115; --fg: #e8eaee; --muted: #9aa3b2; --code: #1a1e25; --line: #2a303a; --accent: #6ea0ff; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 16px; }
+  h1 { margin: 0 0 4px; font-size: 28px; }
+  h2 { margin: 36px 0 8px; font-size: 19px; }
+  p { color: var(--muted); margin: 8px 0; }
+  pre { background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 13.5px; line-height: 1.5; }
+  code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  a { color: var(--accent); }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  td { border-top: 1px solid var(--line); padding: 8px 6px; vertical-align: top; }
+</style>
+</head>
+<body>
+<main>
+<h1>WAVEX packages</h1>
+<p>The signed apt and dnf/yum repository for <a href="https://github.com/wavexVPN/wavex">WAVEX</a>, the open-source post-quantum VPN protocol. Open Networking. Private by Design.</p>
+
+<table>
+  <tr><td><code>wavex-gateway</code></td><td>The server: run your own WAVEX VPN gateway. After installing: <code>sudo wavex-gateway setup</code>, then <code>sudo wavex-gateway add NAME</code> for each device.</td></tr>
+  <tr><td><code>wavex</code></td><td>The Linux client: connects this machine to a gateway with <code>sudo wavex up -config NAME.wavex</code>.</td></tr>
+</table>
+
+<h2>Debian, Ubuntu (apt)</h2>
+<pre><code>curl -fsSL https://wavexvpn.github.io/wavex/wavex.asc | sudo gpg --dearmor -o /usr/share/keyrings/wavex.gpg
+echo "deb [signed-by=/usr/share/keyrings/wavex.gpg] https://wavexvpn.github.io/wavex/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/wavex.list
+sudo apt update
+sudo apt install wavex-gateway     # or: sudo apt install wavex</code></pre>
+
+<h2>Fedora, RHEL, Rocky, Alma, Amazon Linux (dnf or yum)</h2>
+<pre><code>sudo curl -fsSL -o /etc/yum.repos.d/wavex.repo https://wavexvpn.github.io/wavex/rpm/wavex.repo
+sudo dnf install wavex-gateway     # or: sudo yum install wavex-gateway</code></pre>
+
+<h2>Signing key</h2>
+<p>Packages and repository metadata are signed with the <a href="wavex.asc">WAVEX packages key</a>, fingerprint
+<code>C9B6 CFA8 0AC4 3526 A327 3831 C8C5 29A2 C946 EB9A</code>. Releases are also signed with Sigstore; see the
+<a href="https://github.com/wavexVPN/wavex/releases/latest">latest release</a>.</p>
+</main>
+</body>
+</html>

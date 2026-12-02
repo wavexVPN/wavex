@@ -17,6 +17,7 @@ sign() { gpg --batch --yes --local-user "$key" "$@"; }
 
 gpg --batch --armor --export "$key" > "$site/wavex.asc"
 touch "$site/.nojekyll"
+cp "$(dirname "$0")/index.html" "$site/index.html"
 
 # apt: pool/main holds every .deb; dists/stable is the signed index
 mkdir -p "$site/apt/pool/main"
